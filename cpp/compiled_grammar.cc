@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <queue>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -28,25 +30,6 @@ namespace {
 using ByteSet = std::bitset<256>;
 
 /*!
- * \brief Follow single-element choice/sequence wrappers down to the element that is actually
- * matched; the optimizer may or may not leave those wrappers in place.
- */
-Grammar::Impl::GrammarExpr UnwrapSingleElement(
-    const Grammar& grammar, Grammar::Impl::GrammarExpr expr
-) {
-  using GrammarExprType = Grammar::Impl::GrammarExprType;
-  for (int depth = 0; depth < 4; ++depth) {
-    const bool wrapper =
-        expr.type == GrammarExprType::kChoices || expr.type == GrammarExprType::kSequence;
-    if (!wrapper || expr.size() != 1) {
-      break;
-    }
-    expr = grammar->GetGrammarExpr(expr[0]);
-  }
-  return expr;
-}
-
-/*!
  * \brief The next state after `byte` in an FSM whose outgoing character ranges do not overlap.
  * \return -1 when no edge accepts the byte.
  */
@@ -60,32 +43,52 @@ int NextStateOnByte(const CompactFSM& fsm, int state, uint8_t byte) {
 }
 
 /*!
- * \brief Whether rule `rule_id` matches exactly one codepoint of a character class through a
- * deterministic byte FSM, with no rule-level semantics attached. Sets `first_bytes` to the bytes
- * such a codepoint can start with.
+ * \brief Whether rule `rule_id` matches a single finite repetition unit through a deterministic,
+ * non-nullable, prefix-free, acyclic, co-reachable byte FSM, with no rule-level semantics
+ * attached. Sets `first_bytes` to the bytes such a unit can start with.
  */
-bool IsPlainCharacterClassRule(const Grammar& grammar, int32_t rule_id, ByteSet* first_bytes) {
+bool IsCountedRepetitionBodyRule(const Grammar& grammar, int32_t rule_id, ByteSet* first_bytes) {
   const auto& rule = grammar->GetRule(rule_id);
   if (rule_id == grammar->GetRootRuleId() || rule.lookahead_assertion_id != -1 ||
       rule.max_tokens >= 0 || rule.max_chars >= 0 || !rule.capture_name.empty() || rule.is_lazy ||
       rule.temperature.has_value() || grammar->GetSuffixStopInfo(rule_id) != nullptr) {
     return false;
   }
-  const auto body = UnwrapSingleElement(grammar, grammar->GetGrammarExpr(rule.body_expr_id));
   const auto& rule_fsm = grammar->per_rule_fsms[rule_id];
-  if (body.type != Grammar::Impl::GrammarExprType::kCharacterClass || !rule_fsm.has_value()) {
+  if (!rule_fsm.has_value()) {
     return false;
   }
   const auto& fsm = rule_fsm->GetFsm();
-  if (fsm.IsEndState(fsm.GetStart())) {
+  const int start = fsm.GetStart();
+  if (fsm.IsEndState(start)) {
     return false;
   }
-  std::unordered_set<int> reachable_states;
-  fsm.GetReachableStates(&reachable_states);
-  for (int state : reachable_states) {
+  std::unordered_set<int> reachable_set;
+  fsm.GetReachableStates(&reachable_set);
+  if (reachable_set.empty()) {
+    return false;
+  }
+  std::vector<int> reachable(reachable_set.begin(), reachable_set.end());
+  std::unordered_map<int, size_t> state_to_idx;
+  state_to_idx.reserve(reachable.size());
+  for (size_t i = 0; i < reachable.size(); ++i) {
+    state_to_idx.emplace(reachable[i], i);
+  }
+
+  std::vector<std::vector<size_t>> fwd(reachable.size());
+  std::vector<std::vector<size_t>> rev(reachable.size());
+  std::queue<size_t> coreach_q;
+  std::vector<bool> coreach(reachable.size(), false);
+  for (size_t idx = 0; idx < reachable.size(); ++idx) {
+    const int state = reachable[idx];
+    const bool is_end = fsm.IsEndState(state);
+    if (is_end) {
+      coreach[idx] = true;
+      coreach_q.push(idx);
+    }
     ByteSet seen;
     for (const auto& edge : fsm.GetFsm().GetEdges(state)) {
-      if (!edge.IsCharRange() || edge.max > 0xFF || fsm.IsEndState(state)) {
+      if (!edge.IsCharRange() || edge.max > 0xFF || is_end) {
         return false;
       }
       for (int byte = edge.min; byte <= edge.max; ++byte) {
@@ -94,9 +97,59 @@ bool IsPlainCharacterClassRule(const Grammar& grammar, int32_t rule_id, ByteSet*
         }
         seen.set(byte);
       }
+      auto target_it = state_to_idx.find(edge.target);
+      if (target_it == state_to_idx.end()) {
+        return false;
+      }
+      fwd[idx].push_back(target_it->second);
+      rev[target_it->second].push_back(idx);
     }
-    if (state == fsm.GetStart()) {
+    if (state == start) {
       *first_bytes = seen;
+    }
+  }
+  if (coreach_q.empty()) {
+    return false;
+  }
+  while (!coreach_q.empty()) {
+    const size_t u = coreach_q.front();
+    coreach_q.pop();
+    for (size_t p : rev[u]) {
+      if (!coreach[p]) {
+        coreach[p] = true;
+        coreach_q.push(p);
+      }
+    }
+  }
+  for (bool ok : coreach) {
+    if (!ok) {
+      return false;
+    }
+  }
+  // Verify acyclicity (DAG) with iterative 3-color DFS so every repetition consumes bounded bytes.
+  std::vector<uint8_t> color(reachable.size(), 0);
+  for (size_t root = 0; root < reachable.size(); ++root) {
+    if (color[root] != 0) {
+      continue;
+    }
+    std::vector<std::pair<size_t, size_t>> stack;
+    color[root] = 1;
+    stack.emplace_back(root, 0);
+    while (!stack.empty()) {
+      auto& [u, edge_i] = stack.back();
+      if (edge_i < fwd[u].size()) {
+        const size_t v = fwd[u][edge_i++];
+        if (color[v] == 1) {
+          return false;
+        }
+        if (color[v] == 0) {
+          color[v] = 1;
+          stack.emplace_back(v, 0);
+        }
+      } else {
+        color[u] = 2;
+        stack.pop_back();
+      }
     }
   }
   return true;
@@ -135,7 +188,7 @@ std::vector<std::optional<RepetitionFollowBytes>> FindCountedRepetitionBodies(co
       return std::vector<std::optional<RepetitionFollowBytes>>(num_rules);
     }
     ByteSet bytes;
-    if (IsPlainCharacterClassRule(grammar, rule_id, &bytes)) {
+    if (IsCountedRepetitionBodyRule(grammar, rule_id, &bytes)) {
       first_bytes[rule_id] = bytes;
     }
   }
@@ -240,6 +293,9 @@ RepetitionTokenClass ClassifyRepetitionToken(
     const RepetitionFollowBytes& follow_bytes,
     const std::string& token
 ) {
+  if (token.empty()) {
+    return {RepetitionTokenClass::kUndecided};
+  }
   int32_t num_repetitions = 0;
   int state = fsm.GetStart();
   for (size_t i = 0; i < token.size(); ++i) {
