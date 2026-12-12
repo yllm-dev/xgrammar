@@ -2042,11 +2042,11 @@ JSONSchemaConverter::JSONSchemaConverter(
        *number_digit_bounds_.max_exponent_digits <= 0)) {
     throw InvalidJSONSchemaError("Number digit bounds must be positive integers");
   }
-  std::string colon_sep =
-      separators.has_value() ? separators->second : (any_whitespace ? ":" : ": ");
+  colon_sep_ = separators.has_value() ? separators->second : (any_whitespace ? ":" : ": ");
   std::string whitespace = GetWhitespacePattern();
   colon_expr_id_ = FormattingExpression(
-      any_whitespace ? whitespace + " \"" + colon_sep + "\" " + whitespace : "\"" + colon_sep + "\""
+      any_whitespace ? whitespace + " \"" + colon_sep_ + "\" " + whitespace
+                     : "\"" + colon_sep_ + "\""
   );
 }
 
@@ -3849,11 +3849,166 @@ int32_t JSONSchemaConverter::GenerateAny(const AnySpec& spec, const std::string&
   return Choice(choices);
 }
 
+void JSONSchemaConverter::FormatJSONLiteralFixed(const picojson::value& value, std::string* out) {
+  if (value.is<picojson::object>()) {
+    const auto& obj = value.get<picojson::object>();
+    const auto& keys = obj.ordered_keys();
+    if (keys.empty()) {
+      *out += "{}";
+      return;
+    }
+    indent_manager_.StartIndent();
+    *out += '{';
+    if (indent_manager_.enable_newline_) {
+      *out += '\n';
+      out->append(static_cast<size_t>(std::max<int64_t>(0, indent_manager_.total_indent_)), ' ');
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (i > 0) {
+        *out += indent_manager_.separator_;
+        if (indent_manager_.enable_newline_) {
+          *out += '\n';
+          out->append(
+              static_cast<size_t>(std::max<int64_t>(0, indent_manager_.total_indent_)), ' '
+          );
+        }
+      }
+      *out += picojson::value(keys[i]).serialize();
+      *out += colon_sep_;
+      FormatJSONLiteralFixed(obj.at(keys[i]), out);
+    }
+    if (indent_manager_.enable_newline_) {
+      *out += '\n';
+      out->append(
+          static_cast<size_t>(
+              std::max<int64_t>(0, indent_manager_.total_indent_ - indent_manager_.indent_)
+          ),
+          ' '
+      );
+    }
+    *out += '}';
+    indent_manager_.EndIndent();
+    return;
+  }
+  if (value.is<picojson::array>()) {
+    const auto& arr = value.get<picojson::array>();
+    if (arr.empty()) {
+      *out += "[]";
+      return;
+    }
+    indent_manager_.StartIndent();
+    *out += '[';
+    if (indent_manager_.enable_newline_) {
+      *out += '\n';
+      out->append(static_cast<size_t>(std::max<int64_t>(0, indent_manager_.total_indent_)), ' ');
+    }
+    for (size_t i = 0; i < arr.size(); ++i) {
+      if (i > 0) {
+        *out += indent_manager_.separator_;
+        if (indent_manager_.enable_newline_) {
+          *out += '\n';
+          out->append(
+              static_cast<size_t>(std::max<int64_t>(0, indent_manager_.total_indent_)), ' '
+          );
+        }
+      }
+      FormatJSONLiteralFixed(arr[i], out);
+    }
+    if (indent_manager_.enable_newline_) {
+      *out += '\n';
+      out->append(
+          static_cast<size_t>(
+              std::max<int64_t>(0, indent_manager_.total_indent_ - indent_manager_.indent_)
+          ),
+          ' '
+      );
+    }
+    *out += ']';
+    indent_manager_.EndIndent();
+    return;
+  }
+  *out += value.serialize();
+}
+
+int32_t JSONSchemaConverter::GenerateJSONLiteralAnyWhitespace(const picojson::value& value) {
+  if (value.is<picojson::object>()) {
+    const auto& obj = value.get<picojson::object>();
+    const auto& keys = obj.ordered_keys();
+    indent_manager_.StartIndent();
+    int32_t empty_sep = FormattingExpression(indent_manager_.EmptySeparator());
+    if (keys.empty()) {
+      indent_manager_.EndIndent();
+      return Sequence({ByteString("{"), empty_sep, ByteString("}")});
+    }
+    int32_t start_sep = FormattingExpression(indent_manager_.StartSeparator());
+    int32_t middle_sep = FormattingExpression(indent_manager_.MiddleSeparator());
+    int32_t end_sep = FormattingExpression(indent_manager_.EndSeparator());
+    std::vector<int32_t> elements;
+    elements.reserve(keys.size() * 4 + 3);
+    elements.push_back(ByteString("{"));
+    elements.push_back(start_sep);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (i > 0) {
+        elements.push_back(middle_sep);
+      }
+      elements.push_back(ByteString(picojson::value(keys[i]).serialize()));
+      elements.push_back(colon_expr_id_);
+      elements.push_back(GenerateJSONLiteralAnyWhitespace(obj.at(keys[i])));
+    }
+    elements.push_back(end_sep);
+    elements.push_back(ByteString("}"));
+    indent_manager_.EndIndent();
+    return Sequence(elements);
+  }
+  if (value.is<picojson::array>()) {
+    const auto& arr = value.get<picojson::array>();
+    indent_manager_.StartIndent();
+    int32_t empty_sep = FormattingExpression(indent_manager_.EmptySeparator());
+    if (arr.empty()) {
+      indent_manager_.EndIndent();
+      return Sequence({ByteString("["), empty_sep, ByteString("]")});
+    }
+    int32_t start_sep = FormattingExpression(indent_manager_.StartSeparator());
+    int32_t middle_sep = FormattingExpression(indent_manager_.MiddleSeparator());
+    int32_t end_sep = FormattingExpression(indent_manager_.EndSeparator());
+    std::vector<int32_t> elements;
+    elements.reserve(arr.size() * 2 + 3);
+    elements.push_back(ByteString("["));
+    elements.push_back(start_sep);
+    for (size_t i = 0; i < arr.size(); ++i) {
+      if (i > 0) {
+        elements.push_back(middle_sep);
+      }
+      elements.push_back(GenerateJSONLiteralAnyWhitespace(arr[i]));
+    }
+    elements.push_back(end_sep);
+    elements.push_back(ByteString("]"));
+    indent_manager_.EndIndent();
+    return Sequence(elements);
+  }
+  return ByteString(value.serialize());
+}
+
+int32_t JSONSchemaConverter::GenerateJSONLiteral(const std::string& json_value) {
+  if (json_value.empty() || (json_value[0] != '{' && json_value[0] != '[')) {
+    return ByteString(json_value);
+  }
+  picojson::value parsed;
+  XGRAMMAR_CHECK(ParseJSON(parsed, json_value).empty())
+      << "Failed to parse JSON literal: " << json_value;
+  if (any_whitespace_) {
+    return GenerateJSONLiteralAnyWhitespace(parsed);
+  }
+  std::string formatted;
+  FormatJSONLiteralFixed(parsed, &formatted);
+  return ByteString(formatted);
+}
+
 int32_t JSONSchemaConverter::GenerateConst(const ConstSpec& spec, const std::string& rule_name) {
   if (!IsAllowedJSONLiteral(spec.json_value)) {
     return Unsatisfiable();
   }
-  return ByteString(spec.json_value);
+  return GenerateJSONLiteral(spec.json_value);
 }
 
 int32_t JSONSchemaConverter::GenerateEnum(const EnumSpec& spec, const std::string& rule_name) {
@@ -3863,7 +4018,7 @@ int32_t JSONSchemaConverter::GenerateEnum(const EnumSpec& spec, const std::strin
   values.reserve(spec.json_values.size());
   for (const auto& value : spec.json_values) {
     if (IsAllowedJSONLiteral(value)) {
-      values.push_back(ByteString(value));
+      values.push_back(GenerateJSONLiteral(value));
     }
   }
   if (values.empty()) {
