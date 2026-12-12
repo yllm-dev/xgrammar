@@ -265,43 +265,10 @@ class HFTokenizerAnalyzer {
 
 bool TokenizerInfo::Impl::IsSpecialToken(const std::string& token) { return token == ""; }
 
-TokenizerInfo::Impl::Impl(
-    const std::vector<std::string>& encoded_vocab,
-    VocabType vocab_type,
-    std::optional<int> vocab_size,
-    std::optional<std::vector<int32_t>> stop_token_ids,
-    bool add_prefix_space
-)
-    : vocab_type_(vocab_type),
-      vocab_size_(vocab_size.value_or(encoded_vocab.size())),
-      add_prefix_space_(add_prefix_space) {
-  // vocab_size only ever pads the encoded vocab with special ids; a value below the number of
-  // real tokens would leave token ids without a slot and corrupt the id -> index table below.
-  XGRAMMAR_CHECK(vocab_size_ >= static_cast<int>(encoded_vocab.size()))
-      << "vocab_size (" << vocab_size_ << ") must be at least the number of tokens in the vocab ("
-      << encoded_vocab.size() << ").";
-  decoded_vocab_.reserve(encoded_vocab.size());
-  sorted_decoded_vocab_.reserve(encoded_vocab.size());
-  for (int i = 0; i < static_cast<int>(encoded_vocab.size()); ++i) {
-    const std::string& token = TokenDecoder::DecodeToken(encoded_vocab[i], vocab_type_);
-    decoded_vocab_.push_back(token);
-    if ((!stop_token_ids && DETECTION_STOP_TOKENS.count(token)) ||
-        (stop_token_ids &&
-         std::find(stop_token_ids->begin(), stop_token_ids->end(), i) != stop_token_ids->end())) {
-      stop_token_ids_.push_back(i);
-    } else if (IsSpecialToken(token)) {
-      special_token_ids_.push_back(i);
-    } else {
-      sorted_decoded_vocab_.push_back({i, token});
-    }
-  }
-  for (int i = encoded_vocab.size(); i < vocab_size_; ++i) {
-    special_token_ids_.push_back(i);
-  }
-
+void TokenizerInfo::Impl::FinalizeVocabStructures() {
   auto f_compare_token = [](const std::pair<int32_t, std::string>& a,
                             const std::pair<int32_t, std::string>& b) {
-    return a.second < b.second;
+    return a.second < b.second || (a.second == b.second && a.first < b.first);
   };
   std::sort(sorted_decoded_vocab_.begin(), sorted_decoded_vocab_.end(), f_compare_token);
 
@@ -316,17 +283,108 @@ TokenizerInfo::Impl::Impl(
     while ((!prefix_stack.empty()) &&
            (token.compare(0, prefix_stack.top().first.size(), prefix_stack.top().first) != 0)) {
       const auto& top_pair = prefix_stack.top();
-      trie_subtree_nodes_range_[top_pair.second] = i;
+      trie_subtree_nodes_range_[top_pair.second] = static_cast<int32_t>(i);
       prefix_stack.pop();
     }
-    prefix_stack.push({token, i});
+    prefix_stack.push({token, static_cast<int32_t>(i)});
   }
   while (!prefix_stack.empty()) {
     const auto& top_pair = prefix_stack.top();
-    trie_subtree_nodes_range_[top_pair.second] = sorted_decoded_vocab_.size();
+    trie_subtree_nodes_range_[top_pair.second] =
+        static_cast<int32_t>(sorted_decoded_vocab_.size());
     prefix_stack.pop();
   }
   BuildTokenCharData();
+}
+
+TokenizerInfo::Impl::Impl(
+    const std::vector<std::string>& encoded_vocab,
+    VocabType vocab_type,
+    std::optional<int> vocab_size,
+    std::optional<std::vector<int32_t>> stop_token_ids,
+    bool add_prefix_space
+)
+    : vocab_type_(vocab_type),
+      vocab_size_(vocab_size.value_or(static_cast<int>(encoded_vocab.size()))),
+      add_prefix_space_(add_prefix_space) {
+  // vocab_size only ever pads the encoded vocab with special ids; a value below the number of
+  // real tokens would leave token ids without a slot and corrupt the id -> index table below.
+  XGRAMMAR_CHECK(vocab_size_ >= static_cast<int>(encoded_vocab.size()))
+      << "vocab_size (" << vocab_size_ << ") must be at least the number of tokens in the vocab ("
+      << encoded_vocab.size() << ").";
+  std::unordered_set<int32_t> stop_set;
+  if (stop_token_ids.has_value()) {
+    stop_set.insert(stop_token_ids->begin(), stop_token_ids->end());
+  }
+  decoded_vocab_.reserve(encoded_vocab.size());
+  sorted_decoded_vocab_.reserve(encoded_vocab.size());
+  for (int i = 0; i < static_cast<int>(encoded_vocab.size()); ++i) {
+    const std::string& token = TokenDecoder::DecodeToken(encoded_vocab[i], vocab_type_);
+    decoded_vocab_.push_back(token);
+    if ((!stop_token_ids && DETECTION_STOP_TOKENS.count(token)) ||
+        (stop_token_ids && stop_set.count(i))) {
+      stop_token_ids_.push_back(i);
+    } else if (IsSpecialToken(token)) {
+      special_token_ids_.push_back(i);
+    } else {
+      sorted_decoded_vocab_.push_back({i, token});
+    }
+  }
+  for (int i = static_cast<int>(encoded_vocab.size()); i < vocab_size_; ++i) {
+    if (stop_token_ids && stop_set.count(i)) {
+      stop_token_ids_.push_back(i);
+    } else {
+      special_token_ids_.push_back(i);
+    }
+  }
+  FinalizeVocabStructures();
+}
+
+std::shared_ptr<TokenizerInfo::Impl> TokenizerInfo::Impl::FromDecodedVocab(
+    const std::vector<std::string>& decoded_vocab,
+    VocabType vocab_type,
+    std::optional<int> vocab_size,
+    std::optional<std::vector<int32_t>> stop_token_ids,
+    bool add_prefix_space,
+    std::optional<std::vector<int32_t>> special_token_ids
+) {
+  auto impl = std::make_shared<Impl>();
+  impl->vocab_type_ = vocab_type;
+  impl->vocab_size_ = vocab_size.value_or(static_cast<int>(decoded_vocab.size()));
+  impl->add_prefix_space_ = add_prefix_space;
+  XGRAMMAR_CHECK(impl->vocab_size_ >= static_cast<int>(decoded_vocab.size()))
+      << "vocab_size (" << impl->vocab_size_
+      << ") must be at least the number of tokens in the vocab (" << decoded_vocab.size() << ").";
+  std::unordered_set<int32_t> stop_set;
+  if (stop_token_ids.has_value()) {
+    stop_set.insert(stop_token_ids->begin(), stop_token_ids->end());
+  }
+  std::unordered_set<int32_t> special_set;
+  if (special_token_ids.has_value()) {
+    special_set.insert(special_token_ids->begin(), special_token_ids->end());
+  }
+  impl->decoded_vocab_ = decoded_vocab;
+  impl->sorted_decoded_vocab_.reserve(decoded_vocab.size());
+  for (int i = 0; i < static_cast<int>(decoded_vocab.size()); ++i) {
+    const std::string& token = decoded_vocab[i];
+    if ((!stop_token_ids && DETECTION_STOP_TOKENS.count(token)) ||
+        (stop_token_ids && stop_set.count(i))) {
+      impl->stop_token_ids_.push_back(i);
+    } else if (special_token_ids.has_value() ? special_set.count(i) > 0 : IsSpecialToken(token)) {
+      impl->special_token_ids_.push_back(i);
+    } else {
+      impl->sorted_decoded_vocab_.push_back({i, token});
+    }
+  }
+  for (int i = static_cast<int>(decoded_vocab.size()); i < impl->vocab_size_; ++i) {
+    if (stop_token_ids && stop_set.count(i)) {
+      impl->stop_token_ids_.push_back(i);
+    } else {
+      impl->special_token_ids_.push_back(i);
+    }
+  }
+  impl->FinalizeVocabStructures();
+  return impl;
 }
 
 std::optional<std::string> TokenizerInfo::Impl::Validate() const {
@@ -535,6 +593,19 @@ const std::vector<int32_t>& TokenizerInfo::GetTrieSubtreeNodesRange() const {
 }
 
 std::string TokenizerInfo::DumpMetadata() const { return pimpl_->DumpMetadata(); }
+
+TokenizerInfo TokenizerInfo::FromDecodedVocab(
+    const std::vector<std::string>& decoded_vocab,
+    VocabType vocab_type,
+    std::optional<int> vocab_size,
+    std::optional<std::vector<int32_t>> stop_token_ids,
+    bool add_prefix_space,
+    std::optional<std::vector<int32_t>> special_token_ids
+) {
+  return TokenizerInfo(Impl::FromDecodedVocab(
+      decoded_vocab, vocab_type, vocab_size, stop_token_ids, add_prefix_space, special_token_ids
+  ));
+}
 
 TokenizerInfo TokenizerInfo::FromVocabAndMetadata(
     const std::vector<std::string>& encoded_vocab, const std::string& metadata
