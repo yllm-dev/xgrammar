@@ -1063,10 +1063,13 @@ FSMWithStartEnd FSMWithStartEnd::Plus() const {
 
 FSMWithStartEnd FSMWithStartEnd::Optional() const {
   FSM fsm = fsm_.Copy();
-  if (!ends_.empty()) {
-    fsm.AddEpsilonEdge(start_, ends_.front());
-  }
-  return FSMWithStartEnd(fsm, start_, ends_);
+  auto new_start = fsm.AddState();
+  auto new_end = fsm.AddState();
+  fsm.AddEpsilonEdge(new_start, start_);
+  fsm.AddEpsilonEdge(new_start, new_end);
+  std::vector<int32_t> new_ends = ends_;
+  new_ends.push_back(new_end);
+  return FSMWithStartEnd(fsm, new_start, std::move(new_ends));
 }
 
 Result<FSMWithStartEnd> FSMWithStartEnd::Not(int max_result_num_states) const {
