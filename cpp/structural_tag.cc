@@ -103,6 +103,10 @@ picojson::value JSONSchemaFormat::ToJSON() const {
   }
   obj["style"] = picojson::value(style);
   obj["any_order"] = picojson::value(any_order);
+  obj["any_whitespace"] = picojson::value(any_whitespace);
+  if (indent.has_value()) {
+    obj["indent"] = picojson::value(static_cast<int64_t>(*indent));
+  }
   if (!excludes.empty()) {
     obj["excludes"] = StringVectorToJSONArray(excludes);
   }
@@ -586,6 +590,26 @@ Result<JSONSchemaFormat, ISTError> StructuralTagParser::ParseJSONSchemaFormat(
     }
     any_order = any_order_it->second.get<bool>();
   }
+  bool any_whitespace = true;
+  auto any_whitespace_it = obj.find("any_whitespace");
+  if (any_whitespace_it != obj.end()) {
+    if (!any_whitespace_it->second.is<bool>()) {
+      return ResultErr<ISTError>("any_whitespace must be a boolean");
+    }
+    any_whitespace = any_whitespace_it->second.get<bool>();
+  }
+  std::optional<int> indent = std::nullopt;
+  auto indent_it = obj.find("indent");
+  if (indent_it != obj.end() && !indent_it->second.is<picojson::null>()) {
+    if (!indent_it->second.is<double>()) {
+      return ResultErr<ISTError>("indent must be an integer in [0, 64] or null");
+    }
+    double value = indent_it->second.get<double>();
+    if (value < 0 || value > 64 || value != std::floor(value)) {
+      return ResultErr<ISTError>("indent must be an integer in [0, 64] or null");
+    }
+    indent = static_cast<int>(value);
+  }
   std::optional<int> max_whitespace_cnt = std::nullopt;
   auto max_whitespace_cnt_it = obj.find("max_whitespace_cnt");
   if (max_whitespace_cnt_it != obj.end() && !max_whitespace_cnt_it->second.is<picojson::null>()) {
@@ -618,7 +642,9 @@ Result<JSONSchemaFormat, ISTError> StructuralTagParser::ParseJSONSchemaFormat(
       style,
       any_order,
       max_whitespace_cnt,
-      std::move(excludes)
+      std::move(excludes),
+      any_whitespace,
+      indent
   );
 }
 
@@ -1980,11 +2006,11 @@ Result<int, ISTError> StructuralTagGrammarConverter::VisitSub(const JSONSchemaFo
   if (!json_format.has_value()) {
     return ResultErr<ISTError>("Unsupported parsing type: " + format.style);
   }
-  // The whitespace cap comes from the JSONSchemaFormat node (per-tag).
+  // The whitespace mode, indentation, and cap come from the JSONSchemaFormat node (per-tag).
   auto sub_grammar = GrammarNormalizer::Apply(JSONSchemaToGrammar(
       format.json_schema,
-      /*any_whitespace=*/true,
-      /*indent=*/std::nullopt,
+      /*any_whitespace=*/format.any_whitespace,
+      /*indent=*/format.indent,
       /*separators=*/std::nullopt,
       /*strict_mode=*/true,
       /*max_whitespace_cnt=*/format.max_whitespace_cnt,

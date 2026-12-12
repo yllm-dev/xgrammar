@@ -93,18 +93,28 @@ struct JSONSchemaFormat {
   std::optional<int> max_whitespace_cnt = std::nullopt;
   // Substrings forbidden within string values and property names.
   std::vector<std::string> excludes;
+  // Whether to allow any whitespace between tokens of the JSON-schema content. When false, tokens
+  // are separated by the default separators only ({", ", ": "} for compact, {"," , ": "} with
+  // newlines/spaces when indent is set). See Grammar::FromJSONSchema for the semantics.
+  bool any_whitespace = true;
+  // Optional fixed indentation width (in spaces) when any_whitespace is false.
+  std::optional<int> indent = std::nullopt;
   JSONSchemaFormat(
       std::string json_schema,
       std::string style = "json",
       bool any_order = false,
       std::optional<int> max_whitespace_cnt = std::nullopt,
-      std::vector<std::string> excludes = {}
+      std::vector<std::string> excludes = {},
+      bool any_whitespace = true,
+      std::optional<int> indent = std::nullopt
   )
       : json_schema(std::move(json_schema)),
         style(std::move(style)),
         any_order(any_order),
         max_whitespace_cnt(max_whitespace_cnt),
-        excludes(std::move(excludes)) {}
+        excludes(std::move(excludes)),
+        any_whitespace(any_whitespace),
+        indent(indent) {}
   picojson::value ToJSON() const;
 };
 
