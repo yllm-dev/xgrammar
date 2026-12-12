@@ -418,6 +418,297 @@ void PopulateRepeatInteriorBitsets(
   }
 }
 
+namespace {
+
+inline bool AsciiMasksOverlap(
+    const std::array<uint32_t, 4>& a, const std::array<uint32_t, 4>& b
+) {
+  return ((a[0] & b[0]) | (a[1] & b[1]) | (a[2] & b[2]) | (a[3] & b[3])) != 0;
+}
+
+inline void OrAsciiMask(std::array<uint32_t, 4>* dst, const std::array<uint32_t, 4>& src) {
+  for (int i = 0; i < 4; ++i) {
+    (*dst)[i] |= src[i];
+  }
+}
+
+inline bool RangeOverlapsAsciiMask(
+    int32_t min_byte, int32_t max_byte, const std::array<uint32_t, 4>& mask
+) {
+  int32_t lo = std::max<int32_t>(min_byte, 0);
+  int32_t hi = std::min<int32_t>(max_byte, 127);
+  for (int32_t b = lo; b <= hi; ++b) {
+    if (((mask[b >> 5] >> (b & 31)) & 1u) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+void PopulateBoundedCharLoopInfo(
+    const Grammar& grammar,
+    const TokenizerInfo& tokenizer_info,
+    std::vector<std::optional<CompiledGrammar::Impl::BoundedCharLoopStateInfo>>* out
+) {
+  out->clear();
+  if (grammar.IsNull() || grammar->complete_fsm.IsNull()) {
+    return;
+  }
+  const CompactFSM& complete_fsm = grammar->complete_fsm;
+  const int num_states = complete_fsm.NumStates();
+  bool has_any_loop = false;
+  for (int state = 0; state < num_states && !has_any_loop; ++state) {
+    for (const auto& edge : complete_fsm.GetEdges(state)) {
+      if (edge.IsBoundedCharLoop()) {
+        has_any_loop = true;
+        break;
+      }
+    }
+  }
+  if (!has_any_loop) {
+    return;
+  }
+
+  const int32_t num_rules = grammar->NumRules();
+  const int32_t num_rule_fsms =
+      std::min<int32_t>(num_rules, static_cast<int32_t>(grammar->per_rule_fsms.size()));
+  std::vector<uint8_t> is_nullable(num_rules, 0);
+  for (int32_t rid : grammar->allow_empty_rule_ids) {
+    if (rid >= 0 && rid < num_rules) {
+      is_nullable[rid] = 1;
+    }
+  }
+
+  // Compute the ASCII first-byte set (and whether a token edge can be taken first) for each rule.
+  std::vector<std::array<uint32_t, 4>> rule_first_bytes(num_rules, {0, 0, 0, 0});
+  std::vector<uint8_t> rule_has_token_first(num_rules, 0);
+  std::vector<std::vector<int32_t>> rule_first_refs(num_rules);
+  for (int32_t rid = 0; rid < num_rule_fsms; ++rid) {
+    const auto& opt_fsm = grammar->per_rule_fsms[rid];
+    if (!opt_fsm.has_value()) {
+      continue;
+    }
+    const auto& rule_fsm = opt_fsm->GetFsm();
+    std::unordered_set<int> visited;
+    std::queue<int> q;
+    visited.insert(rule_fsm.GetStart());
+    q.push(rule_fsm.GetStart());
+    while (!q.empty()) {
+      int u = q.front();
+      q.pop();
+      for (const auto& e : complete_fsm.GetEdges(u)) {
+        if (e.IsCharRange()) {
+          int32_t hi = std::min<int32_t>(e.max, 127);
+          for (int32_t b = std::max<int32_t>(e.min, 0); b <= hi; ++b) {
+            rule_first_bytes[rid][b >> 5] |= (uint32_t{1} << (b & 31));
+          }
+        } else if (e.IsBoundedCharLoop()) {
+          OrAsciiMask(&rule_first_bytes[rid], complete_fsm.GetBoundedCharLoopEdgeInfo(e.GetAuxIndex()).CharMask());
+        } else if (e.IsToken() || e.IsExcludeToken()) {
+          rule_has_token_first[rid] = 1;
+        } else if (e.IsEpsilon()) {
+          if (visited.insert(e.target).second) {
+            q.push(e.target);
+          }
+        } else if (e.IsRuleRef()) {
+          int32_t r2 = e.GetRefRuleId();
+          if (r2 >= 0 && r2 < num_rules) {
+            rule_first_refs[rid].push_back(r2);
+            if (is_nullable[r2] && visited.insert(e.target).second) {
+              q.push(e.target);
+            }
+          }
+        } else if (e.IsRepeatRef()) {
+          auto rep = complete_fsm.GetRepeatEdgeInfo(e.GetAuxIndex());
+          int32_t r2 = rep.RuleId();
+          if (r2 >= 0 && r2 < num_rules) {
+            if (rep.Upper() != 0) {
+              rule_first_refs[rid].push_back(r2);
+            }
+            if ((rep.Lower() == 0 || is_nullable[r2]) && visited.insert(e.target).second) {
+              q.push(e.target);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Fixed-point propagation of first-byte masks over rule references.
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (int32_t rid = 0; rid < num_rules; ++rid) {
+      auto before_mask = rule_first_bytes[rid];
+      uint8_t before_tok = rule_has_token_first[rid];
+      for (int32_t r2 : rule_first_refs[rid]) {
+        OrAsciiMask(&rule_first_bytes[rid], rule_first_bytes[r2]);
+        rule_has_token_first[rid] |= rule_has_token_first[r2];
+      }
+      if (rule_first_bytes[rid] != before_mask || rule_has_token_first[rid] != before_tok) {
+        changed = true;
+      }
+    }
+  }
+
+  const auto& sorted_vocab = tokenizer_info.GetSortedDecodedVocab();
+  const auto& tid_to_sorted = tokenizer_info.ImplPtr()->GetTokenIdToSortedVocabIndex();
+  out->assign(num_states, std::nullopt);
+  for (int32_t rid = 0; rid < num_rule_fsms; ++rid) {
+    const auto& opt_fsm = grammar->per_rule_fsms[rid];
+    if (!opt_fsm.has_value()) {
+      continue;
+    }
+    const auto& rule_fsm = opt_fsm->GetFsm();
+    std::unordered_set<int> reachable;
+    rule_fsm.GetReachableStates(&reachable);
+    for (int s : reachable) {
+      if (s < 0 || s >= num_states) {
+        continue;
+      }
+      const FSMEdge* loop_edge = nullptr;
+      bool has_direct_token = false;
+      bool has_direct_exclude = false;
+      for (const auto& e : complete_fsm.GetEdges(s)) {
+        if (e.IsBoundedCharLoop()) {
+          loop_edge = &e;
+        } else if (e.IsToken()) {
+          has_direct_token = true;
+        } else if (e.IsExcludeToken()) {
+          has_direct_exclude = true;
+        }
+      }
+      if (loop_edge == nullptr) {
+        continue;
+      }
+      const auto info = complete_fsm.GetBoundedCharLoopEdgeInfo(loop_edge->GetAuxIndex());
+      const auto loop_mask = info.CharMask();
+      const int32_t upper = info.Upper();
+
+      // Determine whether any 0-byte non-loop continuation from `s` can consume a byte in
+      // `loop_mask`, consume a token edge, or complete this rule.
+      bool disjoint = !rule_fsm.IsEndState(s) && !has_direct_token && !has_direct_exclude;
+      if (disjoint) {
+        std::unordered_set<int> visited;
+        std::queue<int> q;
+        visited.insert(s);
+        q.push(s);
+        while (!q.empty() && disjoint) {
+          int u = q.front();
+          q.pop();
+          if (u != s && rule_fsm.IsEndState(u)) {
+            disjoint = false;
+            break;
+          }
+          for (const auto& e : complete_fsm.GetEdges(u)) {
+            if (u == s && e.IsBoundedCharLoop()) {
+              continue;
+            }
+            if (e.IsCharRange()) {
+              if (RangeOverlapsAsciiMask(e.min, e.max, loop_mask)) {
+                disjoint = false;
+                break;
+              }
+            } else if (e.IsBoundedCharLoop()) {
+              if (AsciiMasksOverlap(
+                      complete_fsm.GetBoundedCharLoopEdgeInfo(e.GetAuxIndex()).CharMask(), loop_mask
+                  )) {
+                disjoint = false;
+                break;
+              }
+            } else if (e.IsToken() || e.IsExcludeToken()) {
+              disjoint = false;
+              break;
+            } else if (e.IsEpsilon()) {
+              if (visited.insert(e.target).second) {
+                q.push(e.target);
+              }
+            } else if (e.IsRuleRef()) {
+              int32_t r2 = e.GetRefRuleId();
+              if (r2 < 0 || r2 >= num_rules || AsciiMasksOverlap(rule_first_bytes[r2], loop_mask) ||
+                  rule_has_token_first[r2]) {
+                disjoint = false;
+                break;
+              }
+              if (is_nullable[r2] && visited.insert(e.target).second) {
+                q.push(e.target);
+              }
+            } else if (e.IsRepeatRef()) {
+              auto rep = complete_fsm.GetRepeatEdgeInfo(e.GetAuxIndex());
+              int32_t r2 = rep.RuleId();
+              if (r2 < 0 || r2 >= num_rules ||
+                  (rep.Upper() != 0 &&
+                   (AsciiMasksOverlap(rule_first_bytes[r2], loop_mask) ||
+                    rule_has_token_first[r2]))) {
+                disjoint = false;
+                break;
+              }
+              if ((rep.Lower() == 0 || is_nullable[r2]) && visited.insert(e.target).second) {
+                q.push(e.target);
+              }
+            }
+          }
+        }
+      }
+
+      if ((*out)[s].has_value()) {
+        (*out)[s]->non_loop_disjoint = (*out)[s]->non_loop_disjoint && disjoint;
+        continue;
+      }
+
+      CompiledGrammar::Impl::BoundedCharLoopStateInfo state_info;
+      state_info.upper = upper;
+      state_info.char_mask = loop_mask;
+      state_info.non_loop_disjoint = disjoint;
+      state_info.has_direct_token_edge = has_direct_token || has_direct_exclude;
+      if (has_direct_exclude) {
+        DynamicBitset atomic_bitset(tokenizer_info.GetVocabSize());
+        const auto& state_edges = complete_fsm.GetEdges(s);
+        for (const auto& [tid, _] : sorted_vocab) {
+          for (const auto& e : state_edges) {
+            if ((e.IsToken() && complete_fsm.GetTokenEdgeInfo(e.GetAuxIndex()).Contains(tid)) ||
+                (e.IsExcludeToken() &&
+                 complete_fsm.GetExcludeTokenEdgeInfo(e.GetAuxIndex()).Accepts(tid))) {
+              atomic_bitset.Set(tid, true);
+              break;
+            }
+          }
+        }
+        state_info.direct_atomic_accepted_bitset = std::move(atomic_bitset);
+      } else if (has_direct_token) {
+        for (const auto& e : complete_fsm.GetEdges(s)) {
+          if (!e.IsToken()) {
+            continue;
+          }
+          const auto tok_info = complete_fsm.GetTokenEdgeInfo(e.GetAuxIndex());
+          for (int32_t i = 0; i < tok_info.Count(); ++i) {
+            const int32_t tid = tok_info.TokenIds()[i];
+            if (tid >= 0 && tid < static_cast<int32_t>(tid_to_sorted.size()) &&
+                tid_to_sorted[tid] >= 0) {
+              state_info.direct_token_accepted_ids.push_back(tid);
+            }
+          }
+        }
+        std::sort(
+            state_info.direct_token_accepted_ids.begin(),
+            state_info.direct_token_accepted_ids.end()
+        );
+        state_info.direct_token_accepted_ids.erase(
+            std::unique(
+                state_info.direct_token_accepted_ids.begin(),
+                state_info.direct_token_accepted_ids.end()
+            ),
+            state_info.direct_token_accepted_ids.end()
+        );
+      }
+      state_info.lookup = tokenizer_info.ImplPtr()->GetBoundedCharLoopLookup(loop_mask, upper);
+      (*out)[s] = std::move(state_info);
+    }
+  }
+}
+
 /******************* AdaptiveTokenMask *******************/
 
 AdaptiveTokenMask::AdaptiveTokenMask(
@@ -600,6 +891,9 @@ std::optional<SerializationError> DeserializeJSONValue(
   if (impl->grammar.IsNull()) {
     return ConstructDeserializeError("Expect a non-null grammar", type_name);
   }
+  if (!impl->grammar->optimized) {
+    return ConstructDeserializeError("CompiledGrammar requires an optimized grammar", type_name);
+  }
   if (object.find("tokenizer_metadata") == object.end()) {
     return ConstructDeserializeError("Expect a 'tokenizer_metadata' field", type_name);
   }
@@ -646,9 +940,24 @@ std::optional<SerializationError> DeserializeJSONValue(
       );
     }
   }
-  // The repeat-interior fast path is derived from the grammar, so it is rebuilt here instead of
-  // being part of the serialized form.
+  // The repeat-interior and bounded-char-loop fast paths are derived from the grammar, so they are
+  // rebuilt here instead of being part of the serialized form.
   PopulateRepeatInteriorBitsets(impl->grammar, tokenizer_info, &impl->adaptive_token_mask_cache);
+  PopulateBoundedCharLoopInfo(
+      impl->grammar, tokenizer_info, &impl->bounded_char_loop_state_info
+  );
+  if (!impl->bounded_char_loop_state_info.empty()) {
+    for (const auto& [state, mask] : impl->adaptive_token_mask_cache) {
+      if (state.rule_id >= 0 && state.element_id >= 0 &&
+          state.element_id < static_cast<int32_t>(impl->bounded_char_loop_state_info.size()) &&
+          impl->bounded_char_loop_state_info[state.element_id].has_value() &&
+          mask.store_type == AdaptiveTokenMask::StoreType::kRejected) {
+        return ConstructDeserializeError(
+            "bounded char loop state mask must not use StoreType::kRejected", type_name
+        );
+      }
+    }
+  }
   return std::nullopt;
 }
 

@@ -3,17 +3,38 @@
 
 #include <picojson.h>
 
+#include <array>
 #include <cstdint>
+#include <list>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "support/dynamic_bitset.h"
 #include "support/reflection.h"
 #include "xgrammar/tokenizer_info.h"
 
 namespace xgrammar {
+
+/*!
+ * \brief Immutable snapshot of per-tokenizer leading-character-count tables for a positive ASCII
+ * character class, shared lock-free across GrammarMatchers at runtime.
+ */
+struct BoundedCharLoopLookup {
+  /*! \brief leading_counts[sorted_vocab_idx] = number of consecutive leading bytes in the class. */
+  std::shared_ptr<const std::vector<uint16_t>> leading_counts;
+  /*! \brief Maximum leading byte count across all tokens in sorted_decoded_vocab_. */
+  int32_t max_leading_count = 0;
+  /*!
+   * \brief allowed_le_bitsets[k] has bit token_id set iff token_id is in sorted_decoded_vocab_
+   * and its leading class byte count is <= k. Populated for 0 <= k < min(upper, max_leading_count).
+   */
+  std::vector<std::shared_ptr<const DynamicBitset>> allowed_le_bitsets;
+};
 
 class TokenizerInfo::Impl {
  public:
@@ -53,6 +74,9 @@ class TokenizerInfo::Impl {
   int32_t GetMaxTokenChars() const;
   void BuildTokenIdToSortedVocabIndex();
   void BuildTokenCharData();
+  std::shared_ptr<const BoundedCharLoopLookup> GetBoundedCharLoopLookup(
+      const std::array<uint32_t, 4>& char_mask, int32_t upper
+  ) const;
 
   /*!
    * \brief Check that the token ids and per-token arrays are consistent with the vocabulary. Used
@@ -104,6 +128,24 @@ class TokenizerInfo::Impl {
   /*! \brief Unicode codepoint counts for the sorted decoded vocabulary. */
   int32_t max_token_chars_ = 0;
   std::vector<int32_t> token_char_counts_;
+
+  struct BoundedCharClassCacheEntry {
+    std::array<uint32_t, 4> char_mask;
+    std::shared_ptr<const std::vector<uint16_t>> leading_counts;
+    int32_t max_leading_count = 0;
+    std::vector<std::vector<int32_t>> token_ids_by_leading_count;
+    std::vector<std::shared_ptr<const DynamicBitset>> allowed_le_bitsets;
+    std::shared_ptr<const BoundedCharLoopLookup> snapshot;
+  };
+  struct BoundedCharClassCache {
+    static constexpr size_t kMaxEntries = 16;
+    std::mutex mutex;
+    // Ordered most-recently-used at front(), least-recently-used at back().
+    std::list<BoundedCharClassCacheEntry> entries;
+  };
+  /*! \brief Lazily populated per-character-class leading-count cache shared by all grammars. */
+  mutable std::shared_ptr<BoundedCharClassCache> bounded_char_class_cache_ =
+      std::make_shared<BoundedCharClassCache>();
 
   /*!
    * \brief The tokens used to detect stop tokens from the vocabulary.

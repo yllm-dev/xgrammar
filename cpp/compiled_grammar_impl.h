@@ -8,10 +8,12 @@
 
 #include <xgrammar/grammar.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -20,6 +22,7 @@
 #include "earley_parser.h"
 #include "support/dynamic_bitset.h"
 #include "support/reflection.h"
+#include "tokenizer_info_impl.h"
 #include "xgrammar/compiler.h"
 #include "xgrammar/exception.h"
 
@@ -165,6 +168,23 @@ class CompiledGrammar::Impl {
   /*! \brief Tag dispatch data needed to generate token masks on demand. */
   std::unordered_map<int32_t, DynamicBitset> tag_dispatch_rule_id_to_second_slicing_bitset;
 
+  /*!
+   * \brief Derived per-state metadata for FSM states that carry a kBoundedCharLoop self-loop.
+   * Indexed by complete_fsm state_id; empty when the grammar has no kBoundedCharLoop edges.
+   * Rebuilt from the grammar + tokenizer_info at compile and deserialize time without scanning
+   * the full vocabulary per compiled grammar.
+   */
+  struct BoundedCharLoopStateInfo {
+    int32_t upper = 0;
+    std::array<uint32_t, 4> char_mask{0, 0, 0, 0};
+    bool non_loop_disjoint = false;
+    bool has_direct_token_edge = false;
+    std::vector<int32_t> direct_token_accepted_ids;
+    std::optional<DynamicBitset> direct_atomic_accepted_bitset;
+    std::shared_ptr<const BoundedCharLoopLookup> lookup;
+  };
+  std::vector<std::optional<BoundedCharLoopStateInfo>> bounded_char_loop_state_info;
+
   /*! \brief Get an existing token mask or generate and cache it on demand. */
   const AdaptiveTokenMask& GetAdaptiveTokenMask(const ParserState& state);
 
@@ -198,6 +218,16 @@ void PopulateRepeatInteriorBitsets(
     const Grammar& grammar,
     const TokenizerInfo& tokenizer_info,
     std::unordered_map<ParserState, AdaptiveTokenMask, StateHashForCache, StateEqualForCache>* cache
+);
+
+/*!
+ * \brief Populate derived per-state metadata and immutable per-tokenizer lookup snapshots for
+ * every FSM state carrying a kBoundedCharLoop edge.
+ */
+void PopulateBoundedCharLoopInfo(
+    const Grammar& grammar,
+    const TokenizerInfo& tokenizer_info,
+    std::vector<std::optional<CompiledGrammar::Impl::BoundedCharLoopStateInfo>>* out
 );
 
 XGRAMMAR_MEMBER_TABLE(
