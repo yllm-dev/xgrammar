@@ -119,6 +119,13 @@ class GrammarBuilder {
       const std::vector<CharacterClassElement>& elements, bool is_negative = false
   );
 
+  /*!
+   * \brief Add a GrammarExpr for a bounded 0..max_repeat_count positive ASCII character class.
+   */
+  int32_t AddCharacterClassBounded(
+      const std::vector<CharacterClassElement>& elements, int32_t max_repeat_count
+  );
+
   /*! \brief Add a GrammarExpr for empty string.*/
   int32_t AddEmptyStr();
 

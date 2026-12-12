@@ -329,6 +329,7 @@ class StructureNormalizerImpl : public GrammarMutator {
       case GrammarExprType::kByteString:
       case GrammarExprType::kCharacterClass:
       case GrammarExprType::kCharacterClassStar:
+      case GrammarExprType::kCharacterClassBounded:
       case GrammarExprType::kRuleRef:
       case GrammarExprType::kRepeat:
       case GrammarExprType::kToken:
@@ -354,6 +355,7 @@ class StructureNormalizerImpl : public GrammarMutator {
       case GrammarExprType::kByteString:
       case GrammarExprType::kCharacterClass:
       case GrammarExprType::kCharacterClassStar:
+      case GrammarExprType::kCharacterClassBounded:
       case GrammarExprType::kRuleRef:
       case GrammarExprType::kRepeat:
       case GrammarExprType::kToken:
@@ -399,6 +401,7 @@ class StructureNormalizerImpl : public GrammarMutator {
         case GrammarExprType::kByteString:
         case GrammarExprType::kCharacterClass:
         case GrammarExprType::kCharacterClassStar:
+        case GrammarExprType::kCharacterClassBounded:
         case GrammarExprType::kRuleRef:
         case GrammarExprType::kRepeat:
         case GrammarExprType::kToken:
@@ -495,6 +498,7 @@ class StructureNormalizerImpl : public GrammarMutator {
         case GrammarExprType::kByteString:
         case GrammarExprType::kCharacterClass:
         case GrammarExprType::kCharacterClassStar:
+        case GrammarExprType::kCharacterClassBounded:
         case GrammarExprType::kRuleRef:
         case GrammarExprType::kRepeat:
         case GrammarExprType::kToken:
@@ -1147,7 +1151,6 @@ class RuleRefGraphFinder : public GrammarVisitor<std::vector<std::vector<int32_t
 
   // Inversed reference graph: pointing from referee to referer
   std::vector<std::vector<int32_t>> rule_visit_graph_;
-  int32_t cur_rule_id_;
 };
 
 /*!
@@ -1210,7 +1213,9 @@ class AllowEmptyRuleAnalyzerImpl : public GrammarVisitor<std::vector<int32_t>> {
       for (auto seq_id : grammar_expr) {
         auto seq_expr = base_grammar_->GetGrammarExpr(seq_id);
         if (std::all_of(seq_expr.begin(), seq_expr.end(), [&](int32_t i) {
-              return base_grammar_->GetGrammarExpr(i).type == GrammarExprType::kCharacterClassStar;
+              auto t = base_grammar_->GetGrammarExpr(i).type;
+              return t == GrammarExprType::kCharacterClassStar ||
+                     t == GrammarExprType::kCharacterClassBounded;
             })) {
           empty_rule_id_set->insert(i);
           break;
@@ -1232,6 +1237,7 @@ class AllowEmptyRuleAnalyzerImpl : public GrammarVisitor<std::vector<int32_t>> {
       return (element_expr.type == GrammarExprType::kRuleRef &&
               empty_rule_id_set.count(element_expr[0])) ||
              element_expr.type == GrammarExprType::kCharacterClassStar ||
+             element_expr.type == GrammarExprType::kCharacterClassBounded ||
              (element_expr.type == GrammarExprType::kRepeat &&
               (empty_rule_id_set.count(element_expr[0]) || element_expr[1] == 0));
     });
@@ -1397,6 +1403,9 @@ class GrammarFSMBuilderImpl {
   void BuildCharacterClassStar(
       const GrammarExpr& expr, int start_state, std::vector<int32_t>* end_states
   );
+  void BuildCharacterClassBounded(
+      const GrammarExpr& expr, int start_state, std::vector<int32_t>* end_states
+  );
   void BuildRepeat(const GrammarExpr& expr, int start_state, std::vector<int32_t>* end_states);
   void BuildToken(const GrammarExpr& expr, int start_state, std::vector<int32_t>* end_states);
   void BuildExcludeToken(
@@ -1527,6 +1536,21 @@ void GrammarFSMBuilderImpl::BuildCharacterClassStar(
   end_states->push_back(start_state);
 }
 
+void GrammarFSMBuilderImpl::BuildCharacterClassBounded(
+    const GrammarExpr& expr, int start_state, std::vector<int32_t>* end_states
+) {
+  XGRAMMAR_DCHECK(expr.type == ExprType::kCharacterClassBounded);
+  end_states->clear();
+  std::array<uint32_t, 4> mask{0, 0, 0, 0};
+  for (int i = 1; i + 1 < static_cast<int>(expr.size()); i += 2) {
+    for (int ch = expr[i]; ch <= expr[i + 1]; ++ch) {
+      mask[ch >> 5] |= (uint32_t{1} << (ch & 31));
+    }
+  }
+  target_fsm_.AddBoundedCharLoopEdge(start_state, expr[0], mask);
+  end_states->push_back(start_state);
+}
+
 FSMWithStartEnd GrammarFSMBuilderImpl::BuildRuleFSM(
     const Grammar& grammar, int rule_id, GrammarBuilder* grammar_builder
 ) {
@@ -1571,6 +1595,8 @@ FSMWithStartEnd GrammarFSMBuilderImpl::CharacterClass(const GrammarExpr& expr) {
   GrammarFSMBuilderImpl builder(result_fsm);
   if (expr.type == ExprType::kCharacterClassStar) {
     builder.BuildCharacterClassStar(expr, start_state, &end_states);
+  } else if (expr.type == ExprType::kCharacterClassBounded) {
+    builder.BuildCharacterClassBounded(expr, start_state, &end_states);
   } else {
     builder.BuildCharacterClass(expr, start_state, &end_states);
   }
@@ -1631,6 +1657,8 @@ void GrammarFSMBuilderImpl::BuildExpression(
       return BuildCharacterClass(expr, start_state, end_states);
     case ExprType::kCharacterClassStar:
       return BuildCharacterClassStar(expr, start_state, end_states);
+    case ExprType::kCharacterClassBounded:
+      return BuildCharacterClassBounded(expr, start_state, end_states);
     case ExprType::kRuleRef:
       return BuildRuleRef(expr, start_state, end_states);
     case ExprType::kRepeat:
@@ -2090,6 +2118,28 @@ class RegularGrammarFSMBuilder {
       case ExprType::kCharacterClass:
       case ExprType::kCharacterClassStar:
         return Append(GrammarFSMBuilderImpl::CharacterClass(expr), start, end);
+      case ExprType::kCharacterClassBounded: {
+        int64_t upper = expr[0];
+        if (upper > max_num_states_) {
+          return Fail("bounded character class exceeds the intermediate FSM state limit");
+        }
+        int current = start;
+        for (int64_t i = 0; i <= upper; ++i) {
+          fsm_.AddEpsilonEdge(current, end);
+          if (i == upper) {
+            break;
+          }
+          int next = AddState();
+          if (next < 0) {
+            return false;
+          }
+          for (int r = 1; r + 1 < static_cast<int>(expr.size()); r += 2) {
+            fsm_.AddEdge(current, next, expr[r], expr[r + 1]);
+          }
+          current = next;
+        }
+        return true;
+      }
       case ExprType::kRuleRef:
         if (expr[0] == rule_id) {
           if (!tail) {
@@ -2295,6 +2345,68 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
     return *has_lazy_rules_;
   }
 
+  /*! \brief Whether rule_id is inside a lazy or suffix/stop helper rule subgraph where
+   * kCharacterClassBounded must not be emitted. */
+  bool IsBoundedCharLoopDisabledForRule(int32_t rule_id) {
+    if (!bounded_char_loop_disabled_rules_.has_value()) {
+      const int32_t num_rules = base_grammar_->NumRules();
+      std::vector<bool> disabled(num_rules, false);
+      std::queue<int32_t> q;
+      auto mark = [&](int32_t id) {
+        if (id >= 0 && id < num_rules && !disabled[id]) {
+          disabled[id] = true;
+          q.push(id);
+        }
+      };
+      for (int32_t i = 0; i < num_rules; ++i) {
+        if (base_grammar_->GetRule(i).is_lazy) {
+          mark(i);
+        }
+        if (const auto* info = base_grammar_->GetSuffixStopInfo(i)) {
+          if (info->body_rule_id >= 0) mark(info->body_rule_id);
+          if (info->marker_rule_id >= 0) mark(info->marker_rule_id);
+        }
+      }
+      auto collect_refs = [&](int32_t expr_id, auto& self) -> void {
+        if (expr_id < 0) return;
+        const auto expr = base_grammar_->GetGrammarExpr(expr_id);
+        switch (expr.type) {
+          case GrammarExprType::kRuleRef:
+          case GrammarExprType::kRepeat:
+            mark(expr[0]);
+            break;
+          case GrammarExprType::kSequence:
+          case GrammarExprType::kChoices:
+            for (int32_t child : expr) self(child, self);
+            break;
+          case GrammarExprType::kTagDispatch: {
+            auto td = base_grammar_->GetTagDispatch(expr);
+            for (const auto& [_, ref_id] : td.tag_rule_pairs) mark(ref_id);
+            break;
+          }
+          case GrammarExprType::kTokenTagDispatch: {
+            auto ttd = base_grammar_->GetTokenTagDispatch(expr);
+            for (const auto& [_, ref_id] : ttd.trigger_rule_pairs) mark(ref_id);
+            break;
+          }
+          default:
+            break;
+        }
+      };
+      while (!q.empty()) {
+        int32_t r = q.front();
+        q.pop();
+        const auto& rule = base_grammar_->GetRule(r);
+        collect_refs(rule.body_expr_id, collect_refs);
+        collect_refs(rule.lookahead_assertion_id, collect_refs);
+      }
+      bounded_char_loop_disabled_rules_ = std::move(disabled);
+    }
+    return rule_id >= 0 &&
+           rule_id < static_cast<int32_t>(bounded_char_loop_disabled_rules_->size()) &&
+           (*bounded_char_loop_disabled_rules_)[rule_id];
+  }
+
   /*! \brief The first byte of the sequence element after the repetition being visited, if known. */
   std::optional<uint8_t> follow_byte_;
 
@@ -2306,6 +2418,9 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
 
   /*! \brief Cache of HasLazyRules. */
   std::optional<bool> has_lazy_rules_;
+
+  /*! \brief Per-rule mask where kCharacterClassBounded is disallowed. */
+  std::optional<std::vector<bool>> bounded_char_loop_disabled_rules_;
 
   /*!
    * \brief Memoization of expanded repetitions, mapping (content of the repeated expr, lower,
@@ -2665,6 +2780,39 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
   // a repetition with a lower bound or without an upper bound keeps the expansion too: the lazy
   // body flattener flattens that expansion but not a counted edge.
   const auto repeated_expr = builder_->GetGrammarExpr(grammar_expr_id);
+  // Bounded 0..upper repetition of a positive ASCII character class (e.g. [ \n\r\t]{0,8} or
+  // [0-9]{0,19}) lowers to an inline kCharacterClassBounded node (a single kBoundedCharLoop FSM
+  // self-loop edge) instead of unrolling into O(upper) rules and O(upper) adaptive token masks.
+  const bool can_inline_bounded_char_loop =
+      lower == 0 && upper >= 1 && upper <= INT32_MAX && plain_rule &&
+      ref_rule.lookahead_assertion_id == -1 && ref_rule.capture_name.empty() &&
+      !HasCharBudgetRules() &&
+      (cur_rule_id_ < 0 || !IsBoundedCharLoopDisabledForRule(cur_rule_id_));
+  if (can_inline_bounded_char_loop) {
+    std::vector<GrammarBuilder::CharacterClassElement> ascii_ranges;
+    bool is_positive_ascii = false;
+    if (repeated_expr.type == GrammarBuilder::GrammarExprType::kCharacterClass &&
+        repeated_expr[0] == 0 && repeated_expr.size() >= 3) {
+      is_positive_ascii = true;
+      for (int i = 1; i + 1 < repeated_expr.size(); i += 2) {
+        if (repeated_expr[i] < 0 || repeated_expr[i] > repeated_expr[i + 1] ||
+            repeated_expr[i + 1] > 0x7F) {
+          is_positive_ascii = false;
+          break;
+        }
+        ascii_ranges.push_back({repeated_expr[i], repeated_expr[i + 1]});
+      }
+    } else if (repeated_expr.type == GrammarBuilder::GrammarExprType::kByteString &&
+               repeated_expr.size() == 1 && repeated_expr[0] >= 0 && repeated_expr[0] <= 0x7F) {
+      is_positive_ascii = true;
+      ascii_ranges.push_back({repeated_expr[0], repeated_expr[0]});
+    }
+    if (is_positive_ascii) {
+      counted_repetition_ = false;
+      return builder_->AddCharacterClassBounded(ascii_ranges, static_cast<int32_t>(upper));
+    }
+  }
+
   bool counted = false;
   int32_t counted_rule_body_expr_id = -1;
   std::vector<int64_t> counted_body_key;
@@ -4020,6 +4168,22 @@ std::optional<uint64_t> GrammarFSMHasherImpl::HashFsm(int fsm_index, bool allow_
         }
         continue;
       }
+      if (edge.IsBoundedCharLoop()) {
+        const auto info = complete_fsm.GetBoundedCharLoopEdgeInfo(edge.GetAuxIndex());
+        const auto mask = info.CharMask();
+        hash_result = HashCombineMixed(
+            hash_result,
+            current_new_state_id,
+            static_cast<int32_t>(edge.min),
+            info.Upper(),
+            static_cast<int32_t>(mask[0]),
+            static_cast<int32_t>(mask[1]),
+            static_cast<int32_t>(mask[2]),
+            static_cast<int32_t>(mask[3]),
+            target_new_id
+        );
+        continue;
+      }
       hash_result = HashCombineMixed(
           hash_result,
           current_new_state_id,
@@ -4061,6 +4225,7 @@ std::optional<uint64_t> GrammarFSMHasherImpl::HashSequence(
       case (GrammarExprType::kByteString):
       case (GrammarExprType::kCharacterClass):
       case (GrammarExprType::kCharacterClassStar):
+      case (GrammarExprType::kCharacterClassBounded):
       case (GrammarExprType::kEmptyStr): {
         for (const auto& element : expr) {
           hash_result = HashCombineMixed(hash_result, element);

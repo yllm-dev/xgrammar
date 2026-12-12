@@ -1884,8 +1884,8 @@ IndentManager::IndentManager(
       total_indent_(0),
       is_first_({true}),
       max_whitespace_cnt_(max_whitespace_cnt) {
-  if (max_whitespace_cnt.has_value() && max_whitespace_cnt.value() <= 0) {
-    XGRAMMAR_LOG(FATAL) << "max_whitespace_cnt must be positive.";
+  if (max_whitespace_cnt.has_value() && max_whitespace_cnt.value() < 0) {
+    throw InvalidJSONSchemaError("max_whitespace_cnt must be non-negative.");
   }
 }
 
@@ -2326,9 +2326,12 @@ int32_t JSONSchemaConverter::WhitespaceExpression() {
     }
     return *whitespace_expr_id_;
   }
-  // Bounded whitespace occurrences intentionally remain distinct, matching the historical
-  // parser-produced rule shape after normalization.
-  return Repeat(
+  if (*max_whitespace_cnt_ == 0) {
+    return Empty();
+  }
+  // Bounded whitespace occurrences lower to inline kCharacterClassBounded in
+  // RepetitionRangeExpander for all max_whitespace_cnt >= 1 (including 1).
+  return builder_.AddRepeatFromExpr(
       "whitespace",
       builder_.AddCharacterClass(elements),
       0,
@@ -2849,21 +2852,23 @@ int32_t JSONSchemaConverter::GenerateInteger(
     }
     return RegexExpression(range_regex, false, /*force_cfg_expansion=*/true);
   }
-  if (number_digit_bounds_.max_integer_digits.has_value()) {
-    const int max_digits = *number_digit_bounds_.max_integer_digits;
-    std::string int_regex =
-        max_digits == 1 ? "0|(|-)[1-9]"
-                        : "0|(|-)[1-9][0-9]{0," + std::to_string(max_digits - 1) + "}";
-    return RegexExpression(int_regex, false, /*force_cfg_expansion=*/false);
-  }
   int32_t optional_minus = Choice({Empty(), ByteString("-")});
+  int32_t tail_digits;
+  if (!number_digit_bounds_.max_integer_digits.has_value()) {
+    tail_digits = builder_.AddCharacterClassStar({{'0', '9'}});
+  } else if (*number_digit_bounds_.max_integer_digits == 1) {
+    tail_digits = Empty();
+  } else {
+    tail_digits = builder_.AddRepeatFromExpr(
+        rule_name + "_digits",
+        builder_.AddCharacterClass({{'0', '9'}}),
+        0,
+        *number_digit_bounds_.max_integer_digits - 1
+    );
+  }
   return Choice(
       {ByteString("0"),
-       Sequence(
-           {optional_minus,
-            builder_.AddCharacterClass({{'1', '9'}}),
-            builder_.AddCharacterClassStar({{'0', '9'}})}
-       )}
+       Sequence({optional_minus, builder_.AddCharacterClass({{'1', '9'}}), tail_digits})}
   );
 }
 
@@ -2939,48 +2944,40 @@ int32_t JSONSchemaConverter::GenerateNumber(const NumberSpec& spec, const std::s
     return RegexExpression(range_regex, false, /*force_cfg_expansion=*/true);
   }
 
-  if (number_digit_bounds_.max_integer_digits.has_value() ||
-      number_digit_bounds_.max_fraction_digits.has_value() ||
-      number_digit_bounds_.max_exponent_digits.has_value()) {
-    std::string int_pat;
-    if (!number_digit_bounds_.max_integer_digits.has_value()) {
-      int_pat = "(0|[1-9][0-9]*)";
-    } else if (*number_digit_bounds_.max_integer_digits == 1) {
-      int_pat = "(0|[1-9])";
-    } else {
-      int_pat =
-          "(0|[1-9][0-9]{0," + std::to_string(*number_digit_bounds_.max_integer_digits - 1) + "})";
+  auto make_zero_or_more_digits = [&](const std::string& suffix, std::optional<int> max_digits) {
+    if (!max_digits.has_value()) {
+      return builder_.AddCharacterClassStar({{'0', '9'}});
     }
-    std::string frac_pat =
-        number_digit_bounds_.max_fraction_digits.has_value()
-            ? "(|\\.[0-9]{1," + std::to_string(*number_digit_bounds_.max_fraction_digits) + "})"
-            : "(|\\.[0-9]+)";
-    std::string exp_pat =
-        number_digit_bounds_.max_exponent_digits.has_value()
-            ? "(|[eE](|[+-])[0-9]{1," +
-                  std::to_string(*number_digit_bounds_.max_exponent_digits) + "})"
-            : "(|[eE](|[+-])[0-9]+)";
-    return RegexExpression(
-        "(|-)" + int_pat + frac_pat + exp_pat, false, /*force_cfg_expansion=*/false
+    if (*max_digits <= 1) {
+      return Empty();
+    }
+    return builder_.AddRepeatFromExpr(
+        rule_name + suffix, builder_.AddCharacterClass({{'0', '9'}}), 0, *max_digits - 1
     );
-  }
-
+  };
   int32_t optional_minus = Choice({Empty(), ByteString("-")});
   int32_t integer_part = Choice(
       {ByteString("0"),
        Sequence(
-           {builder_.AddCharacterClass({{'1', '9'}}), builder_.AddCharacterClassStar({{'0', '9'}})}
+           {builder_.AddCharacterClass({{'1', '9'}}),
+            make_zero_or_more_digits("_int_digits", number_digit_bounds_.max_integer_digits)}
        )}
   );
-  int32_t one_or_more_digits =
-      Repeat(rule_name + "_digits", builder_.AddCharacterClass({{'0', '9'}}), 1, -1);
-  int32_t fraction = Choice({Empty(), Sequence({ByteString("."), one_or_more_digits})});
+  int32_t frac_digits = Sequence(
+      {builder_.AddCharacterClass({{'0', '9'}}),
+       make_zero_or_more_digits("_frac_digits", number_digit_bounds_.max_fraction_digits)}
+  );
+  int32_t fraction = Choice({Empty(), Sequence({ByteString("."), frac_digits})});
+  int32_t exp_digits = Sequence(
+      {builder_.AddCharacterClass({{'0', '9'}}),
+       make_zero_or_more_digits("_exp_digits", number_digit_bounds_.max_exponent_digits)}
+  );
   int32_t exponent = Choice(
       {Empty(),
        Sequence(
            {builder_.AddCharacterClass({{'e', 'e'}, {'E', 'E'}}),
             Choice({Empty(), builder_.AddCharacterClass({{'+', '+'}, {'-', '-'}})}),
-            one_or_more_digits}
+            exp_digits}
        )}
   );
   // Note: The format must be "-"? ("0" | ...) not ("0" | "-"? ...)

@@ -301,6 +301,21 @@ std::pair</* scanable */ bool, /* completable */ bool> EarleyParser::Predict(
       }
       return std::make_pair(true, false);
     }
+    case GrammarExprType::kCharacterClassBounded: {
+      Enqueue(ParserState{
+          state.rule_id,
+          state.sequence_id,
+          state.element_id + 1,
+          state.rule_start_pos,
+          state.budget_deadline,
+          0,
+          0,
+          0,
+          state.active_temperature_rule_id,
+          state.char_budget_deadline
+      });
+      return std::make_pair(state.repeat_count < element_expr[0], false);
+    }
     case GrammarExprType::kRepeat: {
       const int32_t& min_repeat_count = element_expr[1];
       const int32_t& max_repeat_count = element_expr[2];
@@ -361,6 +376,10 @@ void EarleyParser::Scan(const ParserState& state, const uint8_t ch) {
       }
       case (GrammarExprType::kCharacterClassStar): {
         AdvanceCharacterClassStar(state, ch, element_expr);
+        break;
+      }
+      case (GrammarExprType::kCharacterClassBounded): {
+        AdvanceCharacterClassBounded(state, ch, element_expr);
         break;
       }
       default: {
@@ -515,7 +534,8 @@ uint8_t EarleyParser::InitializeFsmStateFlags(int32_t rule_id, int32_t state_id)
     flags |= kFsmStateHasEdges;
   }
   for (const auto& edge : edges) {
-    if (edge.IsCharRange() || edge.IsToken() || edge.IsExcludeToken()) {
+    if (edge.IsCharRange() || edge.IsToken() || edge.IsExcludeToken() ||
+        edge.IsBoundedCharLoop()) {
       flags |= kFsmStateScanable;
       if (edge.IsExcludeToken()) {
         flags |= kFsmStateHasExcludeToken;
@@ -1148,15 +1168,52 @@ void EarleyParser::AdvanceCharacterClassStar(
   }
 }
 
+void EarleyParser::AdvanceCharacterClassBounded(
+    const ParserState& state, const uint8_t ch, const GrammarExpr& sub_sequence
+) {
+  XGRAMMAR_DCHECK(sub_sequence.type == GrammarExprType::kCharacterClassBounded)
+      << "The element type is not supported!";
+  if (state.repeat_count >= sub_sequence[0] || ch >= 0x80) {
+    return;
+  }
+  for (int i = 1; i + 1 < sub_sequence.size(); i += 2) {
+    if (static_cast<uint8_t>(sub_sequence[i]) <= ch &&
+        ch <= static_cast<uint8_t>(sub_sequence[i + 1])) {
+      auto new_state = state;
+      new_state.repeat_count++;
+      Enqueue(std::move(new_state));
+      return;
+    }
+  }
+}
+
 void EarleyParser::AdvanceFsm(const ParserState& state, const uint8_t ch) {
   XGRAMMAR_DCHECK(state.rule_id != -1 && grammar_->per_rule_fsms[state.rule_id].has_value());
   const auto& current_fsm = grammar_->per_rule_fsms[state.rule_id].value();
-  for (const auto& edge : current_fsm.GetFsm().GetFsm().GetEdges(state.element_id)) {
+  const auto& underlying_fsm = current_fsm.GetFsm().GetFsm();
+  for (const auto& edge : underlying_fsm.GetEdges(state.element_id)) {
+    if (edge.IsBoundedCharLoop()) {
+      auto info = underlying_fsm.GetBoundedCharLoopEdgeInfo(edge.GetAuxIndex());
+      if (state.repeat_count < info.Upper() && info.Contains(ch)) {
+        auto new_state = state;
+        new_state.element_id = edge.target;
+        new_state.repeat_count = state.repeat_count + 1;
+        const uint8_t flags = GetFsmStateFlags(state.rule_id, edge.target);
+        if (!(flags & kFsmStateNonTerminal) && !(flags & kFsmStateEnd) &&
+            (flags & kFsmStateScanable)) {
+          EnqueueWithoutProcessing(std::move(new_state));
+        } else {
+          Enqueue(std::move(new_state));
+        }
+      }
+      continue;
+    }
     if ((!edge.IsCharRange()) || ch < edge.min || ch > edge.max) {
       continue;
     }
     auto new_state = state;
     new_state.element_id = edge.target;
+    new_state.repeat_count = 0;
     const uint8_t flags = GetFsmStateFlags(state.rule_id, edge.target);
     if (!(flags & kFsmStateNonTerminal) && !(flags & kFsmStateEnd) && (flags & kFsmStateScanable)) {
       EnqueueWithoutProcessing(std::move(new_state));
@@ -1182,6 +1239,7 @@ void EarleyParser::ScanAtomicToken(const ParserState& state, int32_t token_id) {
     if (!matched) continue;
     auto new_state = state;
     new_state.element_id = edge.target;
+    new_state.repeat_count = 0;
     const uint8_t flags = GetFsmStateFlags(state.rule_id, edge.target);
     if (!(flags & kFsmStateNonTerminal) && !(flags & kFsmStateEnd) && (flags & kFsmStateScanable)) {
       EnqueueWithoutProcessing(std::move(new_state));

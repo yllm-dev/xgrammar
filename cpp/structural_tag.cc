@@ -626,9 +626,17 @@ Result<JSONSchemaFormat, ISTError> StructuralTagParser::ParseJSONSchemaFormat(
   auto max_whitespace_cnt_it = obj.find("max_whitespace_cnt");
   if (max_whitespace_cnt_it != obj.end() && !max_whitespace_cnt_it->second.is<picojson::null>()) {
     if (!max_whitespace_cnt_it->second.is<double>()) {
-      return ResultErr<ISTError>("max_whitespace_cnt must be an integer or null");
+      return ResultErr<ISTError>(
+          "max_whitespace_cnt must be a non-negative 32-bit integer or null"
+      );
     }
-    max_whitespace_cnt = static_cast<int>(max_whitespace_cnt_it->second.get<int64_t>());
+    double value = max_whitespace_cnt_it->second.get<double>();
+    if (value < 0 || value > std::numeric_limits<int32_t>::max() || value != std::floor(value)) {
+      return ResultErr<ISTError>(
+          "max_whitespace_cnt must be a non-negative 32-bit integer or null"
+      );
+    }
+    max_whitespace_cnt = static_cast<int>(value);
   }
   std::vector<std::string> excludes;
   if (auto it = obj.find("excludes"); it != obj.end()) {

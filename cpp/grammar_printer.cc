@@ -88,6 +88,8 @@ std::string GrammarPrinter::PrintGrammarExpr(const GrammarExpr& grammar_expr) {
       return PrintCharacterClass(grammar_expr);
     case GrammarExprType::kCharacterClassStar:
       return PrintCharacterClassStar(grammar_expr);
+    case GrammarExprType::kCharacterClassBounded:
+      return PrintCharacterClassBounded(grammar_expr);
     case GrammarExprType::kEmptyStr:
       return PrintEmptyStr(grammar_expr);
     case GrammarExprType::kRuleRef:
@@ -152,6 +154,23 @@ std::string GrammarPrinter::PrintCharacterClass(const GrammarExpr& grammar_expr)
 
 std::string GrammarPrinter::PrintCharacterClassStar(const GrammarExpr& grammar_expr) {
   return PrintCharacterClass(grammar_expr) + "*";
+}
+
+std::string GrammarPrinter::PrintCharacterClassBounded(const GrammarExpr& grammar_expr) {
+  static const std::unordered_map<TCodepoint, std::string> kCustomEscapeMap = {
+      {'-', "\\-"}, {']', "\\]"}
+  };
+  std::string result = "[";
+  for (auto i = 1; i < grammar_expr.data_len; i += 2) {
+    result += EscapeString(grammar_expr[i], kCustomEscapeMap);
+    if (grammar_expr[i] == grammar_expr[i + 1]) {
+      continue;
+    }
+    result += "-";
+    result += EscapeString(grammar_expr[i + 1], kCustomEscapeMap);
+  }
+  result += "]{0, " + std::to_string(grammar_expr[0]) + "}";
+  return result;
 }
 
 std::string GrammarPrinter::PrintEmptyStr(const GrammarExpr& grammar_expr) { return "\"\""; }

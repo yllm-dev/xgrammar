@@ -142,6 +142,26 @@ int32_t GrammarBuilder::AddCharacterClassStar(
   );
 }
 
+int32_t GrammarBuilder::AddCharacterClassBounded(
+    const std::vector<CharacterClassElement>& elements, int32_t max_repeat_count
+) {
+  XGRAMMAR_CHECK(max_repeat_count >= 1)
+      << "AddCharacterClassBounded requires max_repeat_count >= 1, got " << max_repeat_count;
+  XGRAMMAR_CHECK(!elements.empty()) << "AddCharacterClassBounded requires non-empty ranges";
+  std::vector<int32_t> data;
+  data.reserve(1 + elements.size() * 2);
+  data.push_back(max_repeat_count);
+  for (const auto& range : elements) {
+    XGRAMMAR_CHECK(range.lower >= 0 && range.lower <= range.upper && range.upper <= 0x7F)
+        << "AddCharacterClassBounded requires positive ASCII ranges";
+    data.push_back(range.lower);
+    data.push_back(range.upper);
+  }
+  return AddGrammarExpr(
+      {GrammarExprType::kCharacterClassBounded, data.data(), static_cast<int32_t>(data.size())}
+  );
+}
+
 int32_t GrammarBuilder::AddEmptyStr() {
   return AddGrammarExpr({GrammarExprType::kEmptyStr, nullptr, 0});
 }

@@ -215,7 +215,7 @@ std::optional<std::string> Grammar::Impl::Validate() const {
     if (len < 0 || start + 2 + len > data_size) {
       return "The length of grammar expr " + std::to_string(expr_id) + " is out of range";
     }
-    if (type < 0 || type > static_cast<int64_t>(GrammarExprType::kSubstring)) {
+    if (type < 0 || type > static_cast<int64_t>(GrammarExprType::kCharacterClassBounded)) {
       return "Unknown type of grammar expr " + std::to_string(expr_id);
     }
   }
@@ -282,6 +282,13 @@ std::optional<std::string> Grammar::Impl::Validate() const {
           i += chunk_len;
         }
         break;
+      case GrammarExprType::kCharacterClassBounded:
+        // [max_repeat_count, lower0, upper0, ...]
+        ok = size >= 3 && size % 2 == 1 && expr[0] >= 1;
+        for (int64_t i = 1; ok && i < size; i += 2) {
+          ok = expr[i] >= 0 && expr[i] <= expr[i + 1] && expr[i + 1] <= 0x7F;
+        }
+        break;
     }
     if (!ok) {
       return "Grammar expr " + std::to_string(expr_id) + " is malformed";
@@ -338,6 +345,9 @@ std::optional<std::string> Grammar::Impl::Validate() const {
       continue;
     }
     const CompactFSM& fsm = per_rule_fsms[rule_id]->GetFsm().GetFsm();
+    if (!complete_fsm.IsNull() && fsm.ImplPtr() == complete_fsm.ImplPtr()) {
+      continue;
+    }
     if (!fsm_rules_ok(fsm)) {
       return "The FSM of rule " + std::to_string(rule_id) + " refers to a rule out of range";
     }
@@ -352,6 +362,131 @@ std::optional<std::string> Grammar::Impl::Validate() const {
         }
       }
     }
+  }
+  return std::nullopt;
+}
+
+struct PerRuleFsmSerializeRef {
+  int start = 0;
+  std::vector<int32_t> end_index;
+  bool is_dfa = false;
+  int64_t fsm_edge_num = 0;
+  int edge_num = 0;
+  int node_num = 0;
+};
+
+XGRAMMAR_MEMBER_ARRAY(
+    PerRuleFsmSerializeRef,
+    &PerRuleFsmSerializeRef::start,
+    &PerRuleFsmSerializeRef::end_index,
+    &PerRuleFsmSerializeRef::is_dfa,
+    &PerRuleFsmSerializeRef::fsm_edge_num,
+    &PerRuleFsmSerializeRef::edge_num,
+    &PerRuleFsmSerializeRef::node_num
+);
+
+picojson::value SerializeJSONValue(const Grammar::Impl& impl) {
+  picojson::object obj;
+  obj["rules"] = AutoSerializeJSONValue(impl.rules_);
+  obj["suffix_stop_infos"] = AutoSerializeJSONValue(impl.suffix_stop_infos_);
+  obj["grammar_expr_data"] = AutoSerializeJSONValue(impl.grammar_expr_data_);
+  obj["grammar_expr_indptr"] = AutoSerializeJSONValue(impl.grammar_expr_indptr_);
+  obj["root_rule_id"] = AutoSerializeJSONValue(impl.root_rule_id_);
+  obj["complete_fsm"] = AutoSerializeJSONValue(impl.complete_fsm);
+
+  std::vector<std::optional<PerRuleFsmSerializeRef>> per_rule_refs;
+  per_rule_refs.reserve(impl.per_rule_fsms.size());
+  for (const auto& opt_fsm : impl.per_rule_fsms) {
+    if (!opt_fsm.has_value()) {
+      per_rule_refs.push_back(std::nullopt);
+      continue;
+    }
+    const auto& fsm_se = opt_fsm->GetFsm();
+    XGRAMMAR_CHECK(
+        !impl.complete_fsm.IsNull() && fsm_se.GetFsm().ImplPtr() == impl.complete_fsm.ImplPtr()
+    ) << "Every per-rule FSM must reference complete_fsm during serialization";
+    PerRuleFsmSerializeRef ref;
+    ref.start = fsm_se.GetStart();
+    ref.end_index = fsm_se.GetEnds();
+    ref.is_dfa = fsm_se.IsDfaFlag();
+    ref.fsm_edge_num = static_cast<int64_t>(fsm_se.GetEdgeNumField());
+    ref.edge_num = opt_fsm->GetEdgeNum();
+    ref.node_num = opt_fsm->GetNodeNum();
+    per_rule_refs.push_back(std::move(ref));
+  }
+  obj["per_rule_fsms"] = AutoSerializeJSONValue(per_rule_refs);
+  obj["has_token_edges"] = AutoSerializeJSONValue(impl.has_token_edges);
+  obj["allow_empty_rule_ids"] = AutoSerializeJSONValue(impl.allow_empty_rule_ids);
+  obj["optimized"] = AutoSerializeJSONValue(impl.optimized);
+  return picojson::value(std::move(obj));
+}
+
+std::optional<SerializationError> DeserializeJSONValue(
+    Grammar::Impl* result, const picojson::value& value, const std::string& type_name
+) {
+  if (!value.is<picojson::object>()) {
+    return ConstructDeserializeError("Expect an object", type_name);
+  }
+  const auto& obj = value.get<picojson::object>();
+  auto deserialize_field = [&](const char* name, auto* out) -> std::optional<SerializationError> {
+    auto it = obj.find(name);
+    if (it == obj.end()) {
+      return ConstructDeserializeError("Missing member " + std::string(name), type_name);
+    }
+    return AutoDeserializeJSONValue(out, it->second, type_name);
+  };
+  if (auto err = deserialize_field("rules", &result->rules_)) return err;
+  if (auto err = deserialize_field("suffix_stop_infos", &result->suffix_stop_infos_)) return err;
+  if (auto err = deserialize_field("grammar_expr_data", &result->grammar_expr_data_)) return err;
+  if (auto err = deserialize_field("grammar_expr_indptr", &result->grammar_expr_indptr_)) {
+    return err;
+  }
+  if (auto err = deserialize_field("root_rule_id", &result->root_rule_id_)) return err;
+  if (auto err = deserialize_field("complete_fsm", &result->complete_fsm)) return err;
+
+  std::vector<std::optional<PerRuleFsmSerializeRef>> per_rule_refs;
+  if (auto err = deserialize_field("per_rule_fsms", &per_rule_refs)) return err;
+  if (auto err = deserialize_field("has_token_edges", &result->has_token_edges)) return err;
+  if (auto err = deserialize_field("allow_empty_rule_ids", &result->allow_empty_rule_ids)) {
+    return err;
+  }
+  if (auto err = deserialize_field("optimized", &result->optimized)) return err;
+
+  result->per_rule_fsms.clear();
+  result->per_rule_fsms.reserve(per_rule_refs.size());
+  for (auto& opt_ref : per_rule_refs) {
+    if (!opt_ref.has_value()) {
+      result->per_rule_fsms.push_back(std::nullopt);
+      continue;
+    }
+    if (result->complete_fsm.IsNull()) {
+      return ConstructDeserializeError(
+          "per_rule_fsms contains an entry while complete_fsm is null", type_name
+      );
+    }
+    const int num_states = result->complete_fsm.NumStates();
+    auto in_range = [num_states](int32_t s) { return s >= 0 && s < num_states; };
+    if (!in_range(opt_ref->start) ||
+        !std::all_of(opt_ref->end_index.begin(), opt_ref->end_index.end(), in_range)) {
+      return ConstructDeserializeError("The start or end state is out of range", type_name);
+    }
+    if (opt_ref->fsm_edge_num < 0 || opt_ref->edge_num < 0 || opt_ref->node_num < 0) {
+      return ConstructDeserializeError("Invalid per-rule FSM edge_num or node_num", type_name);
+    }
+    CompactFSMWithStartEnd fsm_se(
+        result->complete_fsm,
+        opt_ref->start,
+        std::move(opt_ref->end_index),
+        opt_ref->is_dfa,
+        static_cast<size_t>(opt_ref->fsm_edge_num)
+    );
+    result->per_rule_fsms.emplace_back(
+        CompactFSMWithStartEndWithSize(std::move(fsm_se), opt_ref->edge_num, opt_ref->node_num)
+    );
+  }
+
+  if (auto err = result->Validate()) {
+    return ConstructDeserializeError(*err, type_name);
   }
   return std::nullopt;
 }

@@ -11,6 +11,7 @@
 #include <xgrammar/object.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -56,6 +57,10 @@ struct FSMEdge {
     //! Accepts any token NOT in the given set. max = aux index into edge_aux_data
     //! (layout: [count, token_id_0, token_id_1, ...]).
     kExcludeToken = -6,
+    //! Bounded positive ASCII character-class self-loop (target == source state).
+    //! max = aux index into edge_aux_data (layout: [upper, mask_w0, mask_w1, mask_w2, mask_w3]).
+    //! Invariant: at most one kBoundedCharLoop edge per state, never coexists with kRepeatRef.
+    kBoundedCharLoop = -7,
   };
 
   inline static constexpr int kMaxChar = 255;
@@ -121,6 +126,8 @@ struct FSMEdge {
 
   bool IsExcludeToken() const { return min == EdgeType::kExcludeToken; }
 
+  bool IsBoundedCharLoop() const { return min == EdgeType::kBoundedCharLoop; }
+
   /*!
    * \brief Get the rule id of the edge.
    * \return The rule id of the edge. -1 if the edge is not a rule reference.
@@ -128,15 +135,17 @@ struct FSMEdge {
   int32_t GetRefRuleId() const { return IsRuleRef() ? max : -1; }
 
   /*!
-   * \brief Get the auxiliary data index for repeat reference edges.
-   * \return The index into the owning FSM's edge_aux_data. -1 if not a repeat reference.
+   * \brief Get the auxiliary data index for edges backed by edge_aux_data.
+   * \return The index into the owning FSM's edge_aux_data. -1 if not an aux edge.
    */
   int32_t GetAuxIndex() const {
-    return (IsRepeatRef() || IsToken() || IsExcludeToken()) ? max : -1;
+    return (IsRepeatRef() || IsToken() || IsExcludeToken() || IsBoundedCharLoop()) ? max : -1;
   }
 
   /*! \brief Check if the edge uses auxiliary data. */
-  bool IsAuxEdge() const { return IsRepeatRef() || IsToken() || IsExcludeToken(); }
+  bool IsAuxEdge() const {
+    return IsRepeatRef() || IsToken() || IsExcludeToken() || IsBoundedCharLoop();
+  }
 
   friend struct member_trait<FSMEdge>;
 };
@@ -174,6 +183,42 @@ struct ExcludeTokenEdgeRef {
     return false;
   }
   bool Accepts(int32_t token_id) const { return !Contains(token_id); }
+};
+
+/*!
+ * \brief View into edge_aux_data for a bounded ASCII character-class self-loop edge
+ * (layout: [upper, mask_w0, mask_w1, mask_w2, mask_w3]).
+ */
+struct BoundedCharLoopEdgeRef {
+  const int32_t* data;
+  int32_t Upper() const { return data[0]; }
+  std::array<uint32_t, 4> CharMask() const {
+    return {
+        static_cast<uint32_t>(data[1]),
+        static_cast<uint32_t>(data[2]),
+        static_cast<uint32_t>(data[3]),
+        static_cast<uint32_t>(data[4])
+    };
+  }
+  bool Contains(uint8_t ch) const {
+    if (ch >= 128) return false;
+    return ((static_cast<uint32_t>(data[1 + (ch >> 5)]) >> (ch & 31)) & 1u) != 0;
+  }
+  int SingleCharOrMinusOne() const {
+    int found = -1;
+    for (int w = 0; w < 4; ++w) {
+      uint32_t word = static_cast<uint32_t>(data[1 + w]);
+      if (word == 0) continue;
+      if (found != -1 || (word & (word - 1)) != 0) return -1;
+      int bit = 0;
+      while ((word & 1u) == 0) {
+        word >>= 1;
+        ++bit;
+      }
+      found = w * 32 + bit;
+    }
+    return found;
+  }
 };
 
 /*!
@@ -367,6 +412,10 @@ class FSM {
 
   void AddExcludeTokenEdge(int from, int to, const std::vector<int32_t>& token_ids);
 
+  void AddBoundedCharLoopEdge(
+      int state, int32_t upper, const std::array<uint32_t, 4>& char_mask
+  );
+
   /*! \brief Get the edge auxiliary data. */
   const std::vector<int32_t>& GetEdgeAuxData() const;
 
@@ -381,6 +430,9 @@ class FSM {
 
   /*! \brief Get exclude-token edge info by aux index. */
   ExcludeTokenEdgeRef GetExcludeTokenEdgeInfo(int32_t idx) const;
+
+  /*! \brief Get bounded char loop edge info by aux index. */
+  BoundedCharLoopEdgeRef GetBoundedCharLoopEdgeInfo(int32_t idx) const;
 
   /*!
    * \brief Add a whole FSM to the current FSM.
@@ -556,6 +608,9 @@ class CompactFSM {
   /*! \brief Get exclude-token edge info by aux index. */
   ExcludeTokenEdgeRef GetExcludeTokenEdgeInfo(int32_t idx) const;
 
+  /*! \brief Get bounded char loop edge info by aux index. */
+  BoundedCharLoopEdgeRef GetBoundedCharLoopEdgeInfo(int32_t idx) const;
+
   /****************** CompactFSM Construction Methods ******************/
 
   /*!
@@ -631,7 +686,8 @@ class FSMWithStartEndBase {
    */
   bool IsScanableState(int state) const {
     for (const auto& edge : fsm_.GetEdges(state)) {
-      if (edge.IsCharRange() || edge.IsToken() || edge.IsExcludeToken()) {
+      if (edge.IsCharRange() || edge.IsToken() || edge.IsExcludeToken() ||
+          edge.IsBoundedCharLoop()) {
         return true;
       }
     }
@@ -915,7 +971,16 @@ class CompactFSMWithStartEnd : public FSMWithStartEndBase<CompactFSM> {
       : FSMWithStartEndBase<CompactFSM>(fsm, start, std::move(ends)),
         edge_num_(fsm.GetNumEdges()) {}
 
+  explicit CompactFSMWithStartEnd(
+      const CompactFSM& fsm, int start, std::vector<int32_t> ends, bool is_dfa, size_t edge_num
+  )
+      : FSMWithStartEndBase<CompactFSM>(fsm, start, std::move(ends), is_dfa),
+        edge_num_(edge_num) {}
+
   using FSMWithStartEndBase<CompactFSM>::FSMWithStartEndBase;
+
+  bool IsDfaFlag() const { return is_dfa_; }
+  size_t GetEdgeNumField() const { return edge_num_; }
 
   /*!
    * \brief Convert the FSMWithStartEnd to a string. Only considers the nodes approachable from the

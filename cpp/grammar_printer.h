@@ -51,6 +51,8 @@ class GrammarPrinter {
   std::string PrintCharacterClass(const GrammarExpr& grammar_expr);
   /*! \brief Print a GrammarExpr for a star quantifier of a character class. */
   std::string PrintCharacterClassStar(const GrammarExpr& grammar_expr);
+  /*! \brief Print a GrammarExpr for a bounded quantifier of a positive ASCII character class. */
+  std::string PrintCharacterClassBounded(const GrammarExpr& grammar_expr);
   /*! \brief Print a GrammarExpr for empty string. */
   std::string PrintEmptyStr(const GrammarExpr& grammar_expr);
   /*! \brief Print a GrammarExpr for rule reference. */
