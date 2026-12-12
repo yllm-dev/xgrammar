@@ -46,7 +46,8 @@ class MiniMaxM3XMLToolCallingConverter : public JSONSchemaConverter {
       bool any_whitespace,
       std::optional<int> max_whitespace_cnt,
       RefResolver ref_resolver = nullptr,
-      bool any_order = false
+      bool any_order = false,
+      NumberDigitBounds number_digit_bounds = {}
   );
 
  protected:
@@ -93,7 +94,8 @@ class XMLToolCallingConverter : public JSONSchemaConverter {
       RefResolver ref_resolver = nullptr,
       JSONFormat json_format = JSONFormat::kQwenXML,
       bool any_order = false,
-      std::vector<std::string> excludes = {}
+      std::vector<std::string> excludes = {},
+      NumberDigitBounds number_digit_bounds = {}
   );
 
   /*! \brief Convert SchemaSpec to grammar with XML format for root object. Note that this function
@@ -208,7 +210,8 @@ class CohereXMLToolCallingConverter : public XMLToolCallingConverter {
       bool any_whitespace,
       std::optional<int> max_whitespace_cnt,
       RefResolver ref_resolver = nullptr,
-      bool any_order = false
+      bool any_order = false,
+      NumberDigitBounds number_digit_bounds = {}
   );
 
  protected:
@@ -316,7 +319,8 @@ class GemmaToolCallingConverter : public JSONSchemaConverter {
       std::optional<int> max_whitespace_cnt,
       RefResolver ref_resolver = nullptr,
       bool any_order = false,
-      std::vector<std::string> excludes = {}
+      std::vector<std::string> excludes = {},
+      NumberDigitBounds number_digit_bounds = {}
   );
 
   // The Gemma string delimiter that replaces the JSON double quote.

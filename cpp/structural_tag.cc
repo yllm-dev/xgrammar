@@ -114,6 +114,18 @@ picojson::value JSONSchemaFormat::ToJSON() const {
   } else {
     obj["max_whitespace_cnt"] = picojson::value();
   }
+  if (number_digit_bounds.max_integer_digits.has_value()) {
+    obj["max_integer_digits"] =
+        picojson::value(static_cast<int64_t>(*number_digit_bounds.max_integer_digits));
+  }
+  if (number_digit_bounds.max_fraction_digits.has_value()) {
+    obj["max_fraction_digits"] =
+        picojson::value(static_cast<int64_t>(*number_digit_bounds.max_fraction_digits));
+  }
+  if (number_digit_bounds.max_exponent_digits.has_value()) {
+    obj["max_exponent_digits"] =
+        picojson::value(static_cast<int64_t>(*number_digit_bounds.max_exponent_digits));
+  }
   return picojson::value(std::move(obj));
 }
 
@@ -635,6 +647,40 @@ Result<JSONSchemaFormat, ISTError> StructuralTagParser::ParseJSONSchemaFormat(
     std::sort(excludes.begin(), excludes.end());
     excludes.erase(std::unique(excludes.begin(), excludes.end()), excludes.end());
   }
+  auto parse_positive_int = [&](const char* field_name) -> Result<std::optional<int>, ISTError> {
+    auto it = obj.find(field_name);
+    if (it == obj.end() || it->second.is<picojson::null>()) {
+      return ResultOk<std::optional<int>>(std::nullopt);
+    }
+    if (!it->second.is<double>()) {
+      return ResultErr<ISTError>(
+          std::string(field_name) + " must be a positive 32-bit integer or null"
+      );
+    }
+    double value = it->second.get<double>();
+    if (value < 1 || value > std::numeric_limits<int32_t>::max() || value != std::floor(value)) {
+      return ResultErr<ISTError>(
+          std::string(field_name) + " must be a positive 32-bit integer or null"
+      );
+    }
+    return ResultOk<std::optional<int>>(static_cast<int>(value));
+  };
+  NumberDigitBounds digit_bounds;
+  auto max_int_res = parse_positive_int("max_integer_digits");
+  if (max_int_res.IsErr()) {
+    return ResultErr<ISTError>(std::move(max_int_res).UnwrapErr());
+  }
+  digit_bounds.max_integer_digits = std::move(max_int_res).Unwrap();
+  auto max_frac_res = parse_positive_int("max_fraction_digits");
+  if (max_frac_res.IsErr()) {
+    return ResultErr<ISTError>(std::move(max_frac_res).UnwrapErr());
+  }
+  digit_bounds.max_fraction_digits = std::move(max_frac_res).Unwrap();
+  auto max_exp_res = parse_positive_int("max_exponent_digits");
+  if (max_exp_res.IsErr()) {
+    return ResultErr<ISTError>(std::move(max_exp_res).UnwrapErr());
+  }
+  digit_bounds.max_exponent_digits = std::move(max_exp_res).Unwrap();
   // here introduces a serialization/deserialization overhead; try to avoid it in the future.
   return ResultOk<JSONSchemaFormat>(
       json_schema_it->second.serialize(false),
@@ -643,7 +689,8 @@ Result<JSONSchemaFormat, ISTError> StructuralTagParser::ParseJSONSchemaFormat(
       max_whitespace_cnt,
       std::move(excludes),
       any_whitespace,
-      indent
+      indent,
+      digit_bounds
   );
 }
 
@@ -2015,7 +2062,8 @@ Result<int, ISTError> StructuralTagGrammarConverter::VisitSub(const JSONSchemaFo
       /*max_whitespace_cnt=*/format.max_whitespace_cnt,
       /*any_order=*/format.any_order,
       /*json_format=*/*json_format,
-      /*excludes=*/format.excludes
+      /*excludes=*/format.excludes,
+      /*number_digit_bounds=*/format.number_digit_bounds
   ));
   auto added_root_rule_id = SubGrammarAdder().Apply(&grammar_builder_, sub_grammar);
   return ResultOk(added_root_rule_id);

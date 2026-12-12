@@ -1854,7 +1854,8 @@ JSONSchemaConverter::JSONSchemaConverter(
     std::optional<int> max_whitespace_cnt,
     RefResolver ref_resolver,
     bool any_order,
-    std::vector<std::string> excludes
+    std::vector<std::string> excludes,
+    NumberDigitBounds number_digit_bounds
 )
     : indent_manager_(
           indent,
@@ -1870,7 +1871,16 @@ JSONSchemaConverter::JSONSchemaConverter(
       ),
       any_order_(any_order),
       excludes_(std::move(excludes)),
+      number_digit_bounds_(number_digit_bounds),
       ref_resolver_(std::move(ref_resolver)) {
+  if ((number_digit_bounds_.max_integer_digits.has_value() &&
+       *number_digit_bounds_.max_integer_digits <= 0) ||
+      (number_digit_bounds_.max_fraction_digits.has_value() &&
+       *number_digit_bounds_.max_fraction_digits <= 0) ||
+      (number_digit_bounds_.max_exponent_digits.has_value() &&
+       *number_digit_bounds_.max_exponent_digits <= 0)) {
+    throw InvalidJSONSchemaError("Number digit bounds must be positive integers");
+  }
   std::string colon_sep =
       separators.has_value() ? separators->second : (any_whitespace ? ":" : ": ");
   std::string whitespace = GetWhitespacePattern();
@@ -2630,6 +2640,25 @@ int32_t JSONSchemaConverter::GenerateInteger(
   const EffectiveIntegerRange range = ComputeEffectiveIntegerRange(spec);
   std::optional<int64_t> start = range.start;
   std::optional<int64_t> end = range.end;
+  if (number_digit_bounds_.max_integer_digits.has_value()) {
+    const int max_digits = *number_digit_bounds_.max_integer_digits;
+    auto digit_count = [](int64_t v) -> int {
+      std::string s = std::to_string(v);
+      return static_cast<int>((!s.empty() && s[0] == '-') ? s.size() - 1 : s.size());
+    };
+    if (start.has_value() && digit_count(*start) > max_digits) {
+      throw InvalidJSONSchemaError(
+          "Integer minimum requires more digits than max_integer_digits (" +
+          std::to_string(max_digits) + ")"
+      );
+    }
+    if (end.has_value() && digit_count(*end) > max_digits) {
+      throw InvalidJSONSchemaError(
+          "Integer maximum requires more digits than max_integer_digits (" +
+          std::to_string(max_digits) + ")"
+      );
+    }
+  }
 
   if (spec.multiple_of.has_value()) {
     // ParseInteger keeps multiple_of only when the range is fully bounded (enumerate the
@@ -2649,11 +2678,22 @@ int32_t JSONSchemaConverter::GenerateInteger(
     return GenerateIntegerMultipleOfDFA(*spec.multiple_of, rule_name);
   }
   if (start.has_value() || end.has_value()) {
-    return RegexExpression(
-        GenerateRangeRegex(start, end),
-        false,
-        /*force_cfg_expansion=*/true
-    );
+    std::string range_regex =
+        GenerateRangeRegex(start, end, number_digit_bounds_.max_integer_digits);
+    if (number_digit_bounds_.max_integer_digits.has_value()) {
+      if (range_regex.size() >= 2 && range_regex.front() == '^' && range_regex.back() == '$') {
+        range_regex = range_regex.substr(1, range_regex.size() - 2);
+      }
+      return RegexExpression(range_regex, false, /*force_cfg_expansion=*/false);
+    }
+    return RegexExpression(range_regex, false, /*force_cfg_expansion=*/true);
+  }
+  if (number_digit_bounds_.max_integer_digits.has_value()) {
+    const int max_digits = *number_digit_bounds_.max_integer_digits;
+    std::string int_regex =
+        max_digits == 1 ? "0|(|-)[1-9]"
+                        : "0|(|-)[1-9][0-9]{0," + std::to_string(max_digits - 1) + "}";
+    return RegexExpression(int_regex, false, /*force_cfg_expansion=*/false);
   }
   int32_t optional_minus = Choice({Empty(), ByteString("-")});
   return Choice(
@@ -2717,10 +2757,50 @@ int32_t JSONSchemaConverter::GenerateNumber(const NumberSpec& spec, const std::s
     exclusive_end = true;
   }
   if (start.has_value() || end.has_value()) {
+    int precision = 6;
+    if (number_digit_bounds_.max_fraction_digits.has_value()) {
+      precision = std::min(precision, *number_digit_bounds_.max_fraction_digits);
+    }
+    std::string range_regex = GenerateFloatRangeRegex(
+        start,
+        end,
+        precision,
+        exclusive_start,
+        exclusive_end,
+        number_digit_bounds_.max_integer_digits
+    );
+    if (number_digit_bounds_.max_integer_digits.has_value()) {
+      if (range_regex.size() >= 2 && range_regex.front() == '^' && range_regex.back() == '$') {
+        range_regex = range_regex.substr(1, range_regex.size() - 2);
+      }
+      return RegexExpression(range_regex, false, /*force_cfg_expansion=*/false);
+    }
+    return RegexExpression(range_regex, false, /*force_cfg_expansion=*/true);
+  }
+
+  if (number_digit_bounds_.max_integer_digits.has_value() ||
+      number_digit_bounds_.max_fraction_digits.has_value() ||
+      number_digit_bounds_.max_exponent_digits.has_value()) {
+    std::string int_pat;
+    if (!number_digit_bounds_.max_integer_digits.has_value()) {
+      int_pat = "(0|[1-9][0-9]*)";
+    } else if (*number_digit_bounds_.max_integer_digits == 1) {
+      int_pat = "(0|[1-9])";
+    } else {
+      int_pat =
+          "(0|[1-9][0-9]{0," + std::to_string(*number_digit_bounds_.max_integer_digits - 1) + "})";
+    }
+    std::string frac_pat =
+        number_digit_bounds_.max_fraction_digits.has_value()
+            ? "(|\\.[0-9]{1," + std::to_string(*number_digit_bounds_.max_fraction_digits) + "})"
+            : "(|\\.[0-9]+)";
+    std::string exp_pat =
+        number_digit_bounds_.max_exponent_digits.has_value()
+            ? "(|[eE](|[+-])[0-9]{1," +
+                  std::to_string(*number_digit_bounds_.max_exponent_digits) + "})"
+            : "(|[eE](|[+-])[0-9]+)";
     return RegexExpression(
-        GenerateFloatRangeRegex(start, end, /*precision=*/6, exclusive_start, exclusive_end),
-        false,
-        /*force_cfg_expansion=*/true
+        "(|-)" + int_pat + frac_pat + exp_pat, false, /*force_cfg_expansion=*/false
     );
   }
 
@@ -3810,7 +3890,8 @@ XMLToolCallingConverter::XMLToolCallingConverter(
     RefResolver ref_resolver,
     JSONFormat json_format,
     bool any_order,
-    std::vector<std::string> excludes
+    std::vector<std::string> excludes,
+    NumberDigitBounds number_digit_bounds
 )
     : JSONSchemaConverter(
           indent,
@@ -3819,7 +3900,8 @@ XMLToolCallingConverter::XMLToolCallingConverter(
           max_whitespace_cnt,
           ref_resolver,
           any_order,
-          std::move(excludes)
+          std::move(excludes),
+          number_digit_bounds
       ),
       json_format_(json_format),
       nested_object_level_(0),
@@ -4265,7 +4347,11 @@ class NumberGenerator {
   // Anchored regex matching every integer x with start <= x <= end. Either bound
   // may be std::nullopt for an open side; an empty range yields "^()$". Bounds
   // span the whole int64 range (|INT64_MIN| is handled without negation overflow).
-  static std::string IntegerRangeRegex(std::optional<int64_t> start, std::optional<int64_t> end);
+  static std::string IntegerRangeRegex(
+      std::optional<int64_t> start,
+      std::optional<int64_t> end,
+      std::optional<int> max_integer_digits = std::nullopt
+  );
 
   // Anchored regex matching every number in the range, written with up to
   // `precision` fraction digits. `exclusive_start` / `exclusive_end` exclude the
@@ -4276,7 +4362,8 @@ class NumberGenerator {
       std::optional<double> end,
       int precision,
       bool exclusive_start,
-      bool exclusive_end
+      bool exclusive_end,
+      std::optional<int> max_integer_digits = std::nullopt
   );
 
  private:
@@ -4302,7 +4389,11 @@ class NumberGenerator {
   static std::vector<std::string> IntSameLen(const std::string& a, const std::string& b);
   static std::vector<std::string> NumberPatternsStr(const std::string& lo, const std::string& hi);
   static std::string SubRangeRegexStr(const std::string& lo, const std::string& hi);
-  static std::vector<std::string> AtLeastPositivePatternsStr(const std::string& v_str);
+  static std::string IncrementDigitStr(const std::string& s);
+  static std::string DecrementDigitStr(const std::string& s);
+  static std::vector<std::string> AtLeastPositivePatternsStr(
+      const std::string& v_str, std::optional<int> max_integer_digits = std::nullopt
+  );
 
   // --- Float range ---
   static std::string FormatFloat(double value, int precision);
@@ -4335,7 +4426,8 @@ class NumberGenerator {
       bool strict_low,
       const std::optional<std::string>& high,
       bool strict_high,
-      int precision
+      int precision,
+      std::optional<int> max_integer_digits = std::nullopt
   );
 };
 
@@ -4470,13 +4562,52 @@ std::string NumberGenerator::SubRangeRegexStr(const std::string& lo, const std::
   return "(" + joined + ")";
 }
 
-// Patterns matching every integer in [value(v_str), +infinity) for v_str a
-// positive magnitude string (no leading zeros). Same-length values come from
-// IntSameLen(v_str, 99..9); strictly longer values are any non-zero-led number.
-std::vector<std::string> NumberGenerator::AtLeastPositivePatternsStr(const std::string& v_str) {
+std::string NumberGenerator::IncrementDigitStr(const std::string& s) {
+  std::string out = s;
+  for (int i = static_cast<int>(out.size()) - 1; i >= 0; --i) {
+    if (out[i] < '9') {
+      out[i]++;
+      return out;
+    }
+    out[i] = '0';
+  }
+  out.insert(out.begin(), '1');
+  return out;
+}
+
+std::string NumberGenerator::DecrementDigitStr(const std::string& s) {
+  std::string out = s;
+  for (int i = static_cast<int>(out.size()) - 1; i >= 0; --i) {
+    if (out[i] > '0') {
+      out[i]--;
+      break;
+    }
+    out[i] = '9';
+  }
+  size_t nz = out.find_first_not_of('0');
+  return (nz == std::string::npos) ? "0" : out.substr(nz);
+}
+
+// Patterns matching every integer in [value(v_str), +infinity) (or capped at
+// `max_integer_digits` decimal digits when set) for v_str a positive magnitude
+// string (no leading zeros).
+std::vector<std::string> NumberGenerator::AtLeastPositivePatternsStr(
+    const std::string& v_str, std::optional<int> max_integer_digits
+) {
   int len = static_cast<int>(v_str.size());
+  if (max_integer_digits.has_value() && len > *max_integer_digits) {
+    return {};
+  }
   std::vector<std::string> res = IntSameLen(v_str, std::string(len, '9'));
-  res.push_back("[1-9]\\d{" + std::to_string(len) + ",}");
+  if (!max_integer_digits.has_value()) {
+    res.push_back("[1-9]\\d{" + std::to_string(len) + ",}");
+  } else if (len == *max_integer_digits - 1) {
+    res.push_back("[1-9]\\d{" + std::to_string(len) + "}");
+  } else if (len < *max_integer_digits) {
+    res.push_back(
+        "[1-9]\\d{" + std::to_string(len) + "," + std::to_string(*max_integer_digits - 1) + "}"
+    );
+  }
   return res;
 }
 
@@ -4488,13 +4619,27 @@ std::string NumberGenerator::AbsDigits(int64_t v) {
 }
 
 std::string NumberGenerator::IntegerRangeRegex(
-    std::optional<int64_t> start, std::optional<int64_t> end
+    std::optional<int64_t> start,
+    std::optional<int64_t> end,
+    std::optional<int> max_integer_digits
 ) {
   std::vector<std::string> parts;
   std::ostringstream result;
+  auto open_positive = [&]() -> std::string {
+    if (!max_integer_digits.has_value()) {
+      return "[1-9]\\d*";
+    }
+    if (*max_integer_digits == 1) {
+      return "[1-9]";
+    }
+    return "[1-9]\\d{0," + std::to_string(*max_integer_digits - 1) + "}";
+  };
 
   if (!start && !end) {
-    return "^-?\\d+$";
+    if (!max_integer_digits.has_value()) {
+      return "^-?\\d+$";
+    }
+    return "^(0|-?" + open_positive() + ")$";
   }
 
   if (start && !end) {
@@ -4504,11 +4649,12 @@ std::string NumberGenerator::IntegerRangeRegex(
         parts.push_back("-" + SubRangeRegexStr("1", AbsDigits(start.value())));
       }
       parts.push_back("0");
-      parts.push_back("[1-9]\\d*");
+      parts.push_back(open_positive());
     } else {
       // x >= start with start > 0: same-length values >= start, plus every
-      // value with strictly more digits.
-      for (auto& p : AtLeastPositivePatternsStr(std::to_string(start.value()))) {
+      // value with strictly more digits up to max_integer_digits.
+      for (auto& p :
+           AtLeastPositivePatternsStr(std::to_string(start.value()), max_integer_digits)) {
         parts.push_back(p);
       }
     }
@@ -4516,15 +4662,15 @@ std::string NumberGenerator::IntegerRangeRegex(
 
   if (!start && end) {
     if (end.value() >= 0) {
-      parts.push_back("-[1-9]\\d*");
+      parts.push_back("-" + open_positive());
       parts.push_back("0");
       if (end.value() > 0) {
         parts.push_back(SubRangeRegexStr("1", std::to_string(end.value())));
       }
     } else {
       // x <= end with end < 0: x = -a where a >= |end| > 0, so negate every
-      // pattern for the range [|end|, +infinity).
-      for (auto& p : AtLeastPositivePatternsStr(AbsDigits(end.value()))) {
+      // pattern for the range [|end|, +infinity) capped at max_integer_digits.
+      for (auto& p : AtLeastPositivePatternsStr(AbsDigits(end.value()), max_integer_digits)) {
         parts.push_back("-" + p);
       }
     }
@@ -4891,7 +5037,8 @@ std::vector<std::string> NumberGenerator::PositiveRangeParts(
     bool strict_low,
     const std::optional<std::string>& high,
     bool strict_high,
-    int precision
+    int precision,
+    std::optional<int> max_integer_digits
 ) {
   std::vector<std::string> parts;
   std::string int_low, frac_low;
@@ -4899,8 +5046,7 @@ std::vector<std::string> NumberGenerator::PositiveRangeParts(
   if (int_low == "0" && frac_low.empty()) {
     strict_low = true;
   }
-  int64_t int_low_value = ParseIntCapped(int_low);
-  std::string opt_any_frac = "(\\.\\d{1," + std::to_string(precision) + "})?";
+  std::string opt_any_frac = "(|\\.\\d{1," + std::to_string(precision) + "})";
 
   auto add_with_int_part = [&](const std::string& int_part, const FracPatternSet& set) {
     for (const auto& part : set.parts) {
@@ -4913,19 +5059,27 @@ std::vector<std::string> NumberGenerator::PositiveRangeParts(
 
   if (!high.has_value()) {
     add_with_int_part(int_low, FracGreaterPatterns(frac_low, strict_low, precision));
-    // Guard the +1 against int64 overflow (int_low_value may be clamped to
-    // INT64_MAX for very large bounds).
-    if (int_low_value < std::numeric_limits<int64_t>::max()) {
-      parts.push_back(
-          StripAnchors(IntegerRangeRegex(int_low_value + 1, std::nullopt)) + opt_any_frac
-      );
+    std::string next_int = IncrementDigitStr(int_low);
+    if (!max_integer_digits.has_value() ||
+        static_cast<int>(next_int.size()) <= *max_integer_digits) {
+      std::vector<std::string> tail = AtLeastPositivePatternsStr(next_int, max_integer_digits);
+      if (!tail.empty()) {
+        std::string joined = "(";
+        for (size_t i = 0; i < tail.size(); ++i) {
+          if (i > 0) {
+            joined += "|";
+          }
+          joined += tail[i];
+        }
+        joined += ")";
+        parts.push_back(joined + opt_any_frac);
+      }
     }
     return parts;
   }
 
   std::string int_high, frac_high;
   SplitDecimal(*high, &int_high, &frac_high);
-  int64_t int_high_value = ParseIntCapped(int_high);
   int cmp = CompareDecimal(int_low, frac_low, int_high, frac_high);
   if (cmp > 0 || (cmp == 0 && (strict_low || strict_high))) {
     return parts;
@@ -4933,7 +5087,7 @@ std::vector<std::string> NumberGenerator::PositiveRangeParts(
   if (cmp == 0) {
     // single representable value, with optional redundant trailing zeros
     if (frac_low.empty()) {
-      parts.push_back(int_low + "(\\." + SomeZeros(precision) + ")?");
+      parts.push_back(int_low + "(|\\." + SomeZeros(precision) + ")");
     } else {
       parts.push_back(
           int_low + "\\." + frac_low + OptionalZeros(precision - static_cast<int>(frac_low.size()))
@@ -4947,10 +5101,10 @@ std::vector<std::string> NumberGenerator::PositiveRangeParts(
     );
   } else {
     add_with_int_part(int_low, FracGreaterPatterns(frac_low, strict_low, precision));
-    if (int_high_value - int_low_value >= 2) {
-      parts.push_back(
-          StripAnchors(IntegerRangeRegex(int_low_value + 1, int_high_value - 1)) + opt_any_frac
-      );
+    std::string next_low = IncrementDigitStr(int_low);
+    std::string prev_high = DecrementDigitStr(int_high);
+    if (CompareDigitStr(next_low, prev_high) <= 0) {
+      parts.push_back(SubRangeRegexStr(next_low, prev_high) + opt_any_frac);
     }
     add_with_int_part(int_high, FracLessPatterns(frac_high, strict_high, precision));
   }
@@ -4962,8 +5116,45 @@ std::string NumberGenerator::FloatRangeRegex(
     std::optional<double> end,
     int precision,
     bool exclusive_start,
-    bool exclusive_end
+    bool exclusive_end,
+    std::optional<int> max_integer_digits
 ) {
+  auto validate_bound = [&](std::optional<double> bound,
+                            bool is_start_bound,
+                            bool exclusive,
+                            const char* name) {
+    if (!bound.has_value()) {
+      return;
+    }
+    if (!std::isfinite(*bound)) {
+      throw InvalidJSONSchemaError(std::string("Number ") + name + " must be finite");
+    }
+    if (!max_integer_digits.has_value() || *bound == 0.0) {
+      return;
+    }
+    const double abs_val = std::abs(*bound);
+    if (*max_integer_digits < 300 && abs_val >= 1e300) {
+      throw InvalidJSONSchemaError(
+          std::string("Number ") + name + " requires more integer digits than max_integer_digits (" +
+          std::to_string(*max_integer_digits) + ")"
+      );
+    }
+    const bool is_lower_mag = is_start_bound ? (*bound > 0.0) : (*bound < 0.0);
+    bool dummy_strict = false;
+    std::string grid =
+        RoundBoundToGrid(abs_val, precision, is_lower_mag, exclusive, &dummy_strict);
+    std::string int_part, frac_part;
+    SplitDecimal(grid, &int_part, &frac_part);
+    if (static_cast<int>(int_part.size()) > *max_integer_digits) {
+      throw InvalidJSONSchemaError(
+          std::string("Number ") + name + " requires more integer digits than max_integer_digits (" +
+          std::to_string(*max_integer_digits) + ")"
+      );
+    }
+  };
+  validate_bound(start, /*is_start_bound=*/true, exclusive_start, "minimum");
+  validate_bound(end, /*is_start_bound=*/false, exclusive_end, "maximum");
+
   if (start && end) {
     if (start.value() > end.value() ||
         (start.value() == end.value() && (exclusive_start || exclusive_end))) {
@@ -4972,7 +5163,14 @@ std::string NumberGenerator::FloatRangeRegex(
   }
 
   if (!start && !end) {
-    return "^-?\\d+(\\.\\d{1," + std::to_string(precision) + "})?$";
+    if (!max_integer_digits.has_value()) {
+      return "^-?\\d+(\\.\\d{1," + std::to_string(precision) + "})?$";
+    }
+    std::string int_pat =
+        *max_integer_digits == 1
+            ? "(0|[1-9])"
+            : "(0|[1-9]\\d{0," + std::to_string(*max_integer_digits - 1) + "})";
+    return "^(|-)" + int_pat + "(|\\.\\d{1," + std::to_string(precision) + "})$";
   }
 
   std::vector<std::string> parts;
@@ -4995,7 +5193,8 @@ std::string NumberGenerator::FloatRangeRegex(
           -start.value(), precision, /*is_lower=*/false, exclusive_start, &strict_high
       );
     }
-    for (auto& part : PositiveRangeParts(low, strict_low, high, strict_high, precision)) {
+    for (auto& part :
+         PositiveRangeParts(low, strict_low, high, strict_high, precision, max_integer_digits)) {
       parts.push_back("-" + std::move(part));
     }
   }
@@ -5004,7 +5203,7 @@ std::string NumberGenerator::FloatRangeRegex(
       (!start.has_value() || start.value() < 0 || (start.value() == 0 && !exclusive_start)) &&
       (!end.has_value() || end.value() > 0 || (end.value() == 0 && !exclusive_end));
   if (zero_allowed) {
-    parts.push_back("0(\\." + SomeZeros(precision) + ")?");
+    parts.push_back("0(|\\." + SomeZeros(precision) + ")");
     // Negative zero written with an all-zero fraction ("-0.0".."-0.000000") also
     // denotes 0. PositiveRangeParts never emits magnitude 0, so add these forms
     // explicitly when the range covers the negative side.
@@ -5028,9 +5227,14 @@ std::string NumberGenerator::FloatRangeRegex(
       high =
           RoundBoundToGrid(end.value(), precision, /*is_lower=*/false, exclusive_end, &strict_high);
     }
-    for (auto& part : PositiveRangeParts(low, strict_low, high, strict_high, precision)) {
+    for (auto& part :
+         PositiveRangeParts(low, strict_low, high, strict_high, precision, max_integer_digits)) {
       parts.push_back(std::move(part));
     }
+  }
+
+  if (max_integer_digits.has_value() && parts.empty()) {
+    throw InvalidJSONSchemaError("Number range has no representable values within digit bounds");
   }
 
   std::ostringstream result;
@@ -5047,9 +5251,11 @@ std::string NumberGenerator::FloatRangeRegex(
 }
 
 std::string JSONSchemaConverter::GenerateRangeRegex(
-    std::optional<int64_t> start, std::optional<int64_t> end
+    std::optional<int64_t> start,
+    std::optional<int64_t> end,
+    std::optional<int> max_integer_digits
 ) {
-  return NumberGenerator::IntegerRangeRegex(start, end);
+  return NumberGenerator::IntegerRangeRegex(start, end, max_integer_digits);
 }
 
 std::string JSONSchemaConverter::GenerateFloatRangeRegex(
@@ -5057,9 +5263,12 @@ std::string JSONSchemaConverter::GenerateFloatRangeRegex(
     std::optional<double> end,
     int precision,
     bool exclusive_start,
-    bool exclusive_end
+    bool exclusive_end,
+    std::optional<int> max_integer_digits
 ) {
-  return NumberGenerator::FloatRangeRegex(start, end, precision, exclusive_start, exclusive_end);
+  return NumberGenerator::FloatRangeRegex(
+      start, end, precision, exclusive_start, exclusive_end, max_integer_digits
+  );
 }
 
 // ==================== Public API Functions ====================
@@ -5094,7 +5303,8 @@ Grammar JSONSchemaToGrammar(
     std::optional<int> max_whitespace_cnt,
     bool any_order,
     JSONFormat json_format,
-    std::vector<std::string> excludes
+    std::vector<std::string> excludes,
+    NumberDigitBounds number_digit_bounds
 ) {
   picojson::value schema_value;
   std::string error = ParseJSON(schema_value, schema);
@@ -5123,7 +5333,8 @@ Grammar JSONSchemaToGrammar(
           max_whitespace_cnt,
           std::move(ref_resolver),
           any_order,
-          std::move(excludes)
+          std::move(excludes),
+          number_digit_bounds
       );
       return converter.Convert(spec);
     }
@@ -5142,7 +5353,8 @@ Grammar JSONSchemaToGrammar(
           std::move(ref_resolver),
           json_format,
           any_order,
-          std::move(excludes)
+          std::move(excludes),
+          number_digit_bounds
       );
       return converter.Convert(spec);
     }
@@ -5155,7 +5367,8 @@ Grammar JSONSchemaToGrammar(
           any_whitespace,
           max_whitespace_cnt,
           std::move(ref_resolver),
-          any_order
+          any_order,
+          number_digit_bounds
       );
       return converter.Convert(spec);
     }
@@ -5168,7 +5381,8 @@ Grammar JSONSchemaToGrammar(
           any_whitespace,
           max_whitespace_cnt,
           std::move(ref_resolver),
-          any_order
+          any_order,
+          number_digit_bounds
       );
       return converter.Convert(spec);
     }
@@ -5180,7 +5394,8 @@ Grammar JSONSchemaToGrammar(
           max_whitespace_cnt,
           std::move(ref_resolver),
           any_order,
-          std::move(excludes)
+          std::move(excludes),
+          number_digit_bounds
       );
       return converter.Convert(spec);
     }
@@ -5198,7 +5413,8 @@ std::string JSONSchemaToEBNF(
     bool strict_mode,
     std::optional<int> max_whitespace_cnt,
     JSONFormat json_format,
-    bool any_order
+    bool any_order,
+    NumberDigitBounds number_digit_bounds
 ) {
   picojson::value schema_value;
   std::string err = ParseJSON(schema_value, schema);
@@ -5212,7 +5428,8 @@ std::string JSONSchemaToEBNF(
       strict_mode,
       max_whitespace_cnt,
       json_format,
-      any_order
+      any_order,
+      number_digit_bounds
   );
 }
 
@@ -5224,7 +5441,8 @@ std::string JSONSchemaToEBNF(
     bool strict_mode,
     std::optional<int> max_whitespace_cnt,
     JSONFormat json_format,
-    bool any_order
+    bool any_order,
+    NumberDigitBounds number_digit_bounds
 ) {
   // Parse JSON Schema to SchemaSpec
   SchemaParser parser(schema, {strict_mode, json_format});
@@ -5246,7 +5464,14 @@ std::string JSONSchemaToEBNF(
   switch (json_format) {
     case JSONFormat::kJSON: {
       JSONSchemaConverter converter(
-          indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order
+          indent,
+          separators,
+          any_whitespace,
+          max_whitespace_cnt,
+          ref_resolver,
+          any_order,
+          {},
+          number_digit_bounds
       );
       return GrammarNormalizer::Apply(converter.Convert(spec)).ToString();
     }
@@ -5264,25 +5489,46 @@ std::string JSONSchemaToEBNF(
           max_whitespace_cnt,
           ref_resolver,
           json_format,
-          any_order
+          any_order,
+          {},
+          number_digit_bounds
       );
       return GrammarNormalizer::Apply(converter.Convert(spec)).ToString();
     }
     case JSONFormat::kMiniMaxM3XML: {
       MiniMaxM3XMLToolCallingConverter converter(
-          indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order
+          indent,
+          separators,
+          any_whitespace,
+          max_whitespace_cnt,
+          ref_resolver,
+          any_order,
+          number_digit_bounds
       );
       return GrammarNormalizer::Apply(converter.Convert(spec)).ToString();
     }
     case JSONFormat::kCohereXML: {
       CohereXMLToolCallingConverter converter(
-          indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order
+          indent,
+          separators,
+          any_whitespace,
+          max_whitespace_cnt,
+          ref_resolver,
+          any_order,
+          number_digit_bounds
       );
       return GrammarNormalizer::Apply(converter.Convert(spec)).ToString();
     }
     case JSONFormat::kGemma: {
       GemmaToolCallingConverter converter(
-          indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order
+          indent,
+          separators,
+          any_whitespace,
+          max_whitespace_cnt,
+          ref_resolver,
+          any_order,
+          {},
+          number_digit_bounds
       );
       return GrammarNormalizer::Apply(converter.Convert(spec)).ToString();
     }
