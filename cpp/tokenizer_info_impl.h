@@ -27,6 +27,15 @@ class TokenizerInfo::Impl {
       bool add_prefix_space
   );
 
+  static std::shared_ptr<TokenizerInfo::Impl> FromDecodedVocab(
+      const std::vector<std::string>& decoded_vocab,
+      VocabType vocab_type,
+      std::optional<int> vocab_size,
+      std::optional<std::vector<int32_t>> stop_token_ids,
+      bool add_prefix_space,
+      std::optional<std::vector<int32_t>> special_token_ids
+  );
+
   VocabType GetVocabType() const { return vocab_type_; }
   bool GetAddPrefixSpace() const { return add_prefix_space_; }
   int GetVocabSize() const { return vocab_size_; }
@@ -66,6 +75,7 @@ class TokenizerInfo::Impl {
   bool operator==(const Impl& other) const;
 
  private:
+  void FinalizeVocabStructures();
   static bool IsSpecialToken(const std::string& decoded_token);
 
   /*! \brief The vocabulary type. */

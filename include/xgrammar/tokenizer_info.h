@@ -46,6 +46,19 @@ class TokenizerInfo {
   std::string DumpMetadata() const;
 
   /*!
+   * \brief Create a tokenizer info directly from exact decoded per-token byte sequences without
+   * re-running TokenDecoder::DecodeToken or JSON serialization round-trips.
+   */
+  static TokenizerInfo FromDecodedVocab(
+      const std::vector<std::string>& decoded_vocab,
+      VocabType vocab_type = VocabType::RAW,
+      std::optional<int> vocab_size = std::nullopt,
+      std::optional<std::vector<int32_t>> stop_token_ids = std::nullopt,
+      bool add_prefix_space = false,
+      std::optional<std::vector<int32_t>> special_token_ids = std::nullopt
+  );
+
+  /*!
    * \brief Create a tokenizer info from a vocabulary and metadata.
    * \param encoded_vocab The encoded vocabulary.
    * \param metadata The metadata.
