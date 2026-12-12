@@ -19,6 +19,8 @@
 #include <stack>
 #include <string>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "compiled_grammar_impl.h"
@@ -1358,7 +1360,9 @@ class GrammarFSMBuilderImpl {
   static std::optional<FSMWithStartEnd> TokenTagDispatch(const Grammar::Impl::TokenTagDispatch& ttd
   );
   static std::optional<FSMWithStartEnd> Sequence(const GrammarExpr& expr, const Grammar& grammar);
-  static std::optional<FSMWithStartEnd> Choices(const GrammarExpr& expr, const Grammar& grammar);
+  static std::optional<FSMWithStartEnd> Choices(
+      const GrammarExpr& expr, const Grammar& grammar, GrammarBuilder* grammar_builder = nullptr
+  );
   static std::optional<FSMWithStartEnd> TagDispatch(const Grammar::Impl::TagDispatch& tag_dispatch);
   static Result<FSMWithStartEnd> Regex(const std::string& regex, bool json_string = false);
   /* Building tool functions.*/
@@ -1813,9 +1817,9 @@ void GrammarFSMBuilderImpl::BuildChoices(
 }
 
 std::optional<FSMWithStartEnd> GrammarFSMBuilderImpl::Choices(
-    const GrammarExpr& expr, const Grammar& grammar
+    const GrammarExpr& expr, const Grammar& grammar, GrammarBuilder* grammar_builder
 ) {
-  return BuildExpressionFSM(expr, grammar);
+  return BuildExpressionFSM(expr, grammar, nullptr, grammar_builder);
 }
 
 void GrammarFSMBuilderImpl::AppendFSM(
@@ -2254,6 +2258,8 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
    * \param lower Minimum count (inclusive).
    * \param upper Maximum count (inclusive), or -1 for unbounded.
    * \param counted Keep the repetition as one counted repeat edge.
+   * \param counted_body_key Canonical structural key for sharing the counted body rule.
+   * \param counted_rule_body_expr_id Original rule body expr id when cloning a multi-item body.
    * \return grammar_expr_id of the repetition result.
    */
   int32_t ExpandRepetitionRange(
@@ -2261,7 +2267,9 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
       int32_t grammar_expr_id,
       int64_t lower,
       int64_t upper,
-      bool counted
+      bool counted,
+      const std::vector<int64_t>& counted_body_key,
+      int32_t counted_rule_body_expr_id
   );
 
   /*! \brief Whether any rule of the grammar has a character budget. */
@@ -2314,13 +2322,243 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
   std::map<std::vector<int64_t>, int32_t> repetition_cache_;
 
   /*!
-   * \brief The body rule of the counted repetitions of each character class, by its content and
-   * the byte after the repetition.
+   * \brief The body rule of the counted repetitions of each eligible single-item body, keyed by
+   * its canonical AST signature and the byte after the repetition.
    */
-  std::map<std::vector<int32_t>, int32_t> counted_body_rule_ids_;
+  std::map<std::vector<int64_t>, int32_t> counted_body_rule_ids_;
 };
 
 /****************** Repetition range helpers ******************/
+
+namespace {
+
+/*!
+ * \brief Whether `rule_id` has no rule-level runtime semantics and can safely be inlined into a
+ * single-item counted-repetition body rule.
+ */
+bool IsPlainCountedBodyRule(const Grammar& grammar, int32_t rule_id) {
+  const auto& rule = grammar->GetRule(rule_id);
+  return rule.lookahead_assertion_id == -1 && rule.max_tokens < 0 && rule.max_chars < 0 &&
+         rule.capture_name.empty() && !rule.is_lazy && !rule.temperature.has_value() &&
+         grammar->GetSuffixStopInfo(rule_id) == nullptr;
+}
+
+/*!
+ * \brief Validate and serialize the canonical AST signature of a pure finite-terminal body
+ * candidate for the counted-repetition fast path, following plain non-recursive rule references
+ * (such as `kRegex` subrules hoisted by `StructureNormalizer`).
+ */
+bool CollectCountedBodySignature(
+    const Grammar& grammar,
+    int32_t expr_id,
+    std::vector<int64_t>* key,
+    bool* has_negative_class,
+    std::unordered_set<int32_t>* active_rules,
+    int depth
+) {
+  if (depth > 16) {
+    return false;
+  }
+  const auto expr = grammar->GetGrammarExpr(expr_id);
+  if (expr.type == ExprType::kRuleRef) {
+    const int32_t ref_id = expr[0];
+    if (!IsPlainCountedBodyRule(grammar, ref_id) || !active_rules->insert(ref_id).second) {
+      return false;
+    }
+    const bool ok = CollectCountedBodySignature(
+        grammar, grammar->GetRule(ref_id).body_expr_id, key, has_negative_class, active_rules,
+        depth + 1
+    );
+    active_rules->erase(ref_id);
+    return ok;
+  }
+  key->push_back(static_cast<int64_t>(expr.type));
+  key->push_back(static_cast<int64_t>(expr.size()));
+  switch (expr.type) {
+    case ExprType::kCharacterClass:
+      if (expr.size() < 1) {
+        return false;
+      }
+      if (expr[0] != 0) {
+        *has_negative_class = true;
+      }
+      for (int i = 0; i < expr.size(); ++i) {
+        key->push_back(expr[i]);
+      }
+      return true;
+    case ExprType::kByteString:
+      if (expr.size() <= 0) {
+        return false;
+      }
+      for (int i = 0; i < expr.size(); ++i) {
+        key->push_back(expr[i]);
+      }
+      return true;
+    case ExprType::kRegex:
+      for (int i = 0; i < expr.size(); ++i) {
+        key->push_back(expr[i]);
+      }
+      return true;
+    case ExprType::kSequence:
+    case ExprType::kChoices:
+      if (expr.size() <= 0) {
+        return false;
+      }
+      for (int i = 0; i < expr.size(); ++i) {
+        if (!CollectCountedBodySignature(
+                grammar, expr[i], key, has_negative_class, active_rules, depth + 1
+            )) {
+          return false;
+        }
+      }
+      return true;
+    default:
+      return false;
+  }
+}
+
+/*!
+ * \brief Clone a validated finite-terminal body expression into `dst_builder`, inlining any plain
+ * `kRuleRef` leaves so the resulting body rule compiles into one self-contained byte FSM.
+ */
+int32_t InlineCountedBodyExpr(
+    const Grammar& src_grammar, GrammarBuilder* dst_builder, int32_t expr_id
+) {
+  const auto expr = src_grammar->GetGrammarExpr(expr_id);
+  switch (expr.type) {
+    case ExprType::kRuleRef:
+      return InlineCountedBodyExpr(
+          src_grammar, dst_builder, src_grammar->GetRule(expr[0]).body_expr_id
+      );
+    case ExprType::kCharacterClass:
+    case ExprType::kByteString:
+    case ExprType::kRegex:
+      return dst_builder->AddGrammarExpr(expr);
+    case ExprType::kSequence: {
+      std::vector<int32_t> elems;
+      elems.reserve(expr.size());
+      for (int i = 0; i < expr.size(); ++i) {
+        elems.push_back(InlineCountedBodyExpr(src_grammar, dst_builder, expr[i]));
+      }
+      return dst_builder->AddSequence(elems);
+    }
+    case ExprType::kChoices: {
+      std::vector<int32_t> choices;
+      choices.reserve(expr.size());
+      for (int i = 0; i < expr.size(); ++i) {
+        choices.push_back(InlineCountedBodyExpr(src_grammar, dst_builder, expr[i]));
+      }
+      return dst_builder->AddChoices(choices);
+    }
+    default:
+      XGRAMMAR_UNREACHABLE();
+  }
+}
+
+/*!
+ * \brief Whether `fsm` is a deterministic, non-nullable, prefix-free, acyclic, co-reachable
+ * byte-level DFA, matching the invariants required by `ClassifyRepetitionToken`.
+ */
+bool IsDeterministicPrefixFreeAcyclicByteFSM(
+    const FSMWithStartEnd& fsm, std::bitset<256>* first_bytes
+) {
+  const int start = fsm.GetStart();
+  if (fsm.IsEndState(start)) {
+    return false;
+  }
+  std::unordered_set<int> reachable_set;
+  fsm.GetReachableStates(&reachable_set);
+  if (reachable_set.empty()) {
+    return false;
+  }
+  std::vector<int> reachable(reachable_set.begin(), reachable_set.end());
+  std::unordered_map<int, size_t> state_to_idx;
+  state_to_idx.reserve(reachable.size());
+  for (size_t i = 0; i < reachable.size(); ++i) {
+    state_to_idx.emplace(reachable[i], i);
+  }
+
+  std::vector<std::vector<size_t>> fwd(reachable.size());
+  std::vector<std::vector<size_t>> rev(reachable.size());
+  std::queue<size_t> coreach_q;
+  std::vector<bool> coreach(reachable.size(), false);
+  for (size_t idx = 0; idx < reachable.size(); ++idx) {
+    const int state = reachable[idx];
+    const bool is_end = fsm.IsEndState(state);
+    if (is_end) {
+      coreach[idx] = true;
+      coreach_q.push(idx);
+    }
+    std::bitset<256> seen;
+    for (const auto& edge : fsm.GetFsm().GetEdges(state)) {
+      if (!edge.IsCharRange() || edge.max > 0xFF || is_end) {
+        return false;
+      }
+      for (int byte = edge.min; byte <= edge.max; ++byte) {
+        if (seen[byte]) {
+          return false;
+        }
+        seen.set(byte);
+      }
+      auto target_it = state_to_idx.find(edge.target);
+      if (target_it == state_to_idx.end()) {
+        return false;
+      }
+      fwd[idx].push_back(target_it->second);
+      rev[target_it->second].push_back(idx);
+    }
+    if (state == start) {
+      *first_bytes = seen;
+    }
+  }
+  if (coreach_q.empty()) {
+    return false;
+  }
+  while (!coreach_q.empty()) {
+    const size_t u = coreach_q.front();
+    coreach_q.pop();
+    for (size_t p : rev[u]) {
+      if (!coreach[p]) {
+        coreach[p] = true;
+        coreach_q.push(p);
+      }
+    }
+  }
+  for (bool ok : coreach) {
+    if (!ok) {
+      return false;
+    }
+  }
+  // 3-color iterative DFS to verify acyclicity (DAG): no item may cycle without completing.
+  std::vector<uint8_t> color(reachable.size(), 0);
+  for (size_t root = 0; root < reachable.size(); ++root) {
+    if (color[root] != 0) {
+      continue;
+    }
+    std::vector<std::pair<size_t, size_t>> stack;
+    color[root] = 1;
+    stack.emplace_back(root, 0);
+    while (!stack.empty()) {
+      auto& [u, edge_i] = stack.back();
+      if (edge_i < fwd[u].size()) {
+        const size_t v = fwd[u][edge_i++];
+        if (color[v] == 1) {
+          return false;
+        }
+        if (color[v] == 0) {
+          color[v] = 1;
+          stack.emplace_back(v, 0);
+        }
+      } else {
+        color[u] = 2;
+        stack.pop_back();
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace
 
 int32_t RepetitionRangeExpanderImpl::LegacyHandleRepetitionRange(
     const std::string& cur_rule_name, int32_t grammar_expr_id, int64_t lower, int64_t upper
@@ -2397,12 +2635,12 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
   int32_t grammar_expr_id = builder_->AddRuleRef(rule_id);
   const auto& ref_rule = base_grammar_->GetRule(rule_id);
   const auto& ref_rule_body = base_grammar_->GetGrammarExpr(ref_rule.body_expr_id);
+  const bool plain_rule = ref_rule.max_tokens < 0 && ref_rule.max_chars < 0 &&
+                          base_grammar_->GetSuffixStopInfo(rule_id) == nullptr &&
+                          !ref_rule.is_lazy && !ref_rule.temperature.has_value();
   // Keep the reference to budgeted, suffix/stop, lazy, and temperature rules: replacing it with
   // the rule's content would erase the rule that the runtime semantics apply to.
-  if (ref_rule.max_tokens < 0 && ref_rule.max_chars < 0 &&
-      base_grammar_->GetSuffixStopInfo(rule_id) == nullptr && !ref_rule.is_lazy &&
-      !ref_rule.temperature.has_value() &&
-      ref_rule_body.type == GrammarBuilder::GrammarExprType::kChoices &&
+  if (plain_rule && ref_rule_body.type == GrammarBuilder::GrammarExprType::kChoices &&
       ref_rule_body.size() == 1) {
     const auto& ref_choice = base_grammar_->GetGrammarExpr(ref_rule_body[0]);
     if (ref_choice.size() == 1) {
@@ -2416,25 +2654,70 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
     }
   }
 
-  // A length-bounded JSON string body - a repetition of a negative character class - is kept as
-  // one counted repeat edge when the byte after it is one the class excludes: the matcher then
-  // decides most tokens in the body from the repetition bounds alone
-  // (PopulateRepeatInteriorBitsets). Anywhere else the counted edge would be slower than the
-  // expansion below, which keeps a separate mask per position; that includes grammars with
+  // A length-bounded JSON string body — either a single negative character class or a finite
+  // pure-terminal single-item choice containing one (such as unescaped character OR RFC 8259
+  // escape) — is kept as one counted repeat edge when its byte-level DFA is deterministic,
+  // non-nullable, prefix-free, acyclic, and co-reachable, and the byte after it is excluded from
+  // its start bytes: the matcher then decides most tokens in the body from the repetition bounds
+  // alone (PopulateRepeatInteriorBitsets). Anywhere else the counted edge would be slower than
+  // the expansion below, which keeps a separate mask per position; that includes grammars with
   // character budgets, where the matcher never takes the fast path. In grammars with lazy rules
   // a repetition with a lower bound or without an upper bound keeps the expansion too: the lazy
   // body flattener flattens that expansion but not a counted edge.
   const auto repeated_expr = builder_->GetGrammarExpr(grammar_expr_id);
   bool counted = false;
-  if (repeated_expr.type == GrammarBuilder::GrammarExprType::kCharacterClass &&
-      repeated_expr[0] != 0 && follow_byte_.has_value() && *follow_byte_ < 0x80 &&
-      !HasCharBudgetRules() && ((lower == 0 && upper != -1) || !HasLazyRules())) {
+  int32_t counted_rule_body_expr_id = -1;
+  std::vector<int64_t> counted_body_key;
+  const bool can_count_here = plain_rule && ref_rule.lookahead_assertion_id == -1 &&
+                              ref_rule.capture_name.empty() && follow_byte_.has_value() &&
+                              *follow_byte_ < 0x80 && !HasCharBudgetRules() &&
+                              ((lower == 0 && upper != -1) || !HasLazyRules());
+  if (can_count_here && repeated_expr.type == GrammarBuilder::GrammarExprType::kCharacterClass &&
+      repeated_expr[0] != 0) {
     bool excluded = false;
     for (int i = 1; i + 1 < repeated_expr.size(); i += 2) {
       excluded =
           excluded || (repeated_expr[i] <= *follow_byte_ && *follow_byte_ <= repeated_expr[i + 1]);
     }
-    counted = excluded;
+    if (excluded) {
+      counted = true;
+      counted_body_key.reserve(repeated_expr.size() + 2);
+      counted_body_key.push_back(static_cast<int64_t>(repeated_expr.type));
+      counted_body_key.insert(counted_body_key.end(), repeated_expr.begin(), repeated_expr.end());
+      counted_body_key.push_back(*follow_byte_);
+    }
+  } else if (can_count_here) {
+    std::vector<int64_t> body_sig;
+    bool has_negative_class = false;
+    std::unordered_set<int32_t> active_rules{rule_id};
+    if (CollectCountedBodySignature(
+            base_grammar_, ref_rule.body_expr_id, &body_sig, &has_negative_class, &active_rules, 0
+        ) &&
+        has_negative_class) {
+      GrammarBuilder probe_builder;
+      const int32_t probe_body =
+          InlineCountedBodyExpr(base_grammar_, &probe_builder, ref_rule.body_expr_id);
+      const int32_t probe_root = probe_builder.AddRule("probe", probe_body);
+      const Grammar probe_grammar = probe_builder.Get(probe_root);
+      // Pass a separate mutable GrammarBuilder so kRegex large repeats (> 128) hoist into
+      // kRepeatRef edges in O(1) (matching GrammarFSMBuilder::Apply) without reallocating
+      // probe_grammar's own GrammarExpr storage while it is being traversed.
+      GrammarBuilder probe_hoist_builder;
+      auto body_fsm = GrammarFSMBuilderImpl::Choices(
+          probe_grammar->GetGrammarExpr(probe_grammar->GetRule(probe_root).body_expr_id),
+          probe_grammar,
+          &probe_hoist_builder
+      );
+      std::bitset<256> first_bytes;
+      if (body_fsm.has_value() &&
+          IsDeterministicPrefixFreeAcyclicByteFSM(*body_fsm, &first_bytes) &&
+          !first_bytes[*follow_byte_]) {
+        counted = true;
+        counted_rule_body_expr_id = ref_rule.body_expr_id;
+        counted_body_key = std::move(body_sig);
+        counted_body_key.push_back(*follow_byte_);
+      }
+    }
   }
   counted_repetition_ = counted;
 
@@ -2442,18 +2725,33 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
   // that identical repetitions share one expansion instead of each producing its own chain of
   // rules.
   std::vector<int64_t> cache_key;
-  cache_key.reserve(repeated_expr.size() + 4);
-  cache_key.push_back(static_cast<int64_t>(repeated_expr.type));
-  cache_key.insert(cache_key.end(), repeated_expr.begin(), repeated_expr.end());
-  cache_key.push_back(lower);
-  cache_key.push_back(upper);
-  cache_key.push_back(counted ? *follow_byte_ : -1);
+  if (counted && counted_rule_body_expr_id != -1) {
+    cache_key.reserve(counted_body_key.size() + 2);
+    cache_key.insert(cache_key.end(), counted_body_key.begin(), counted_body_key.end());
+    cache_key.push_back(lower);
+    cache_key.push_back(upper);
+  } else {
+    cache_key.reserve(repeated_expr.size() + 4);
+    cache_key.push_back(static_cast<int64_t>(repeated_expr.type));
+    cache_key.insert(cache_key.end(), repeated_expr.begin(), repeated_expr.end());
+    cache_key.push_back(lower);
+    cache_key.push_back(upper);
+    cache_key.push_back(counted ? *follow_byte_ : -1);
+  }
   auto it = repetition_cache_.find(cache_key);
   if (it != repetition_cache_.end()) {
     return it->second;
   }
 
-  int32_t result = ExpandRepetitionRange(cur_rule_name, grammar_expr_id, lower, upper, counted);
+  int32_t result = ExpandRepetitionRange(
+      cur_rule_name,
+      grammar_expr_id,
+      lower,
+      upper,
+      counted,
+      counted_body_key,
+      counted_rule_body_expr_id
+  );
   repetition_cache_.emplace(std::move(cache_key), result);
   return result;
 }
@@ -2463,7 +2761,9 @@ int32_t RepetitionRangeExpanderImpl::ExpandRepetitionRange(
     int32_t grammar_expr_id,
     int64_t lower,
     int64_t upper,
-    bool counted
+    bool counted,
+    const std::vector<int64_t>& counted_body_key,
+    int32_t counted_rule_body_expr_id
 ) {
   static const int64_t kUnzipThreshold = 128;
   XGRAMMAR_CHECK(lower >= 0 && (upper == -1 || upper >= lower))
@@ -2472,19 +2772,20 @@ int32_t RepetitionRangeExpanderImpl::ExpandRepetitionRange(
   // The generic path below turns a counted repetition into an unrolled head plus a repeat tail
   // with a threshold-long lookahead, which keeps one leaf parser state alive per unrolled copy
   // while the matcher matches inside the repetition. The parser needs a finite upper bound, so
-  // INT32_MAX stands for an unbounded one. Counted repetitions of one character class followed by
+  // INT32_MAX stands for an unbounded one. Counted repetitions of one eligible body followed by
   // the same byte share their body rule whatever their bounds, which the matcher reads from each
   // repeat edge, so the token data of PopulateRepeatInteriorBitsets is built once.
   if (counted) {
-    const auto repeated_expr = builder_->GetGrammarExpr(grammar_expr_id);
-    std::vector<int32_t> body_key(repeated_expr.begin(), repeated_expr.end());
-    body_key.push_back(*follow_byte_);
-    auto [it, inserted] = counted_body_rule_ids_.try_emplace(std::move(body_key), -1);
+    auto [it, inserted] = counted_body_rule_ids_.try_emplace(counted_body_key, -1);
     if (inserted) {
-      it->second = builder_->AddRuleWithHint(
-          cur_rule_name + "_repeat",
-          builder_->AddChoices({builder_->AddSequence({grammar_expr_id})})
-      );
+      int32_t body_expr_id;
+      if (counted_rule_body_expr_id != -1) {
+        body_expr_id =
+            InlineCountedBodyExpr(base_grammar_, builder_, counted_rule_body_expr_id);
+      } else {
+        body_expr_id = builder_->AddChoices({builder_->AddSequence({grammar_expr_id})});
+      }
+      it->second = builder_->AddRuleWithHint(cur_rule_name + "_repeat", body_expr_id);
     }
     return builder_->AddRepeat(
         it->second,
