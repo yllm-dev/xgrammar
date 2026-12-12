@@ -503,11 +503,16 @@ class JSONSchemaConverter {
       const std::optional<int32_t>& additional_property_override = std::nullopt
   );
 
+  int32_t GenerateJSONLiteral(const std::string& json_value);
+  void FormatJSONLiteralFixed(const picojson::value& value, std::string* out);
+  int32_t GenerateJSONLiteralAnyWhitespace(const picojson::value& value);
+
   // ==================== Protected members ====================
 
   GrammarBuilder builder_;
   IndentManager indent_manager_;
   int32_t colon_expr_id_;
+  std::string colon_sep_;
   bool any_whitespace_;
   std::optional<int> max_whitespace_cnt_;
   // Comma used by the compact basic_object/basic_array rules.
