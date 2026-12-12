@@ -761,6 +761,7 @@ class GrammarMatcher::Impl : public EarleyParser {
   DynamicBitset tmp_accepted_bitset_;
   std::vector<int32_t> tmp_rejected_indices_;
   std::vector<int32_t> tmp_rejected_indices_delta_;
+  std::vector<int32_t> tmp_extra_uncertain_indices_;
 };
 
 class BatchGrammarMatcher::Impl {
@@ -1983,7 +1984,16 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
 
   // Lazy insertion can rehash the cache. Pointers to immutable entries remain valid;
   // unordered_map iterators do not. Entries are never erased during this grammar's lifetime.
-  std::vector<std::pair<ParserState, const AdaptiveTokenMask*>> latest_states_with_masks;
+  using BoundedCharLoopStateInfo = CompiledGrammar::Impl::BoundedCharLoopStateInfo;
+  struct StateMaskEntry {
+    ParserState state;
+    const AdaptiveTokenMask* mask;
+    const BoundedCharLoopStateInfo* loop_info;
+    int32_t loop_remaining;
+  };
+  std::vector<StateMaskEntry> latest_states_with_masks;
+  latest_states_with_masks.reserve(latest_states.size());
+  const auto& loop_info_table = compiled_grammar_->bounded_char_loop_state_info;
 
   for (const auto& state : latest_states) {
     const AdaptiveTokenMask* adaptive_token_mask_pointer =
@@ -1996,8 +2006,46 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
         continue;
       }
     }
-    latest_states_with_masks.emplace_back(state, adaptive_token_mask_pointer);
-    if (adaptive_token_mask.store_type == StoreType::kAcceptedBitset) {
+    const BoundedCharLoopStateInfo* loop_info = nullptr;
+    int32_t loop_remaining = 0;
+    if (!loop_info_table.empty() && state.rule_id >= 0 && state.repeat_count > 0 &&
+        state.element_id >= 0 && state.element_id < static_cast<int32_t>(loop_info_table.size()) &&
+        loop_info_table[state.element_id].has_value()) {
+      const auto& candidate = *loop_info_table[state.element_id];
+      const int32_t rem = std::max<int32_t>(0, candidate.upper - state.repeat_count);
+      if (candidate.lookup != nullptr && candidate.lookup->leading_counts != nullptr &&
+          rem < candidate.lookup->max_leading_count &&
+          rem < static_cast<int32_t>(candidate.lookup->allowed_le_bitsets.size())) {
+        loop_info = &candidate;
+        loop_remaining = rem;
+      }
+    }
+    latest_states_with_masks.push_back(
+        {state, adaptive_token_mask_pointer, loop_info, loop_remaining}
+    );
+    if (loop_info != nullptr) {
+      XGRAMMAR_DCHECK(adaptive_token_mask.store_type != StoreType::kRejected);
+      if (adaptive_token_mask.store_type == StoreType::kAcceptedBitset) {
+        const auto& allowed_le = *loop_info->lookup->allowed_le_bitsets[loop_remaining];
+        tmp_accepted_bitset_.OrWithIntersection(adaptive_token_mask.accepted_bitset, allowed_le);
+      } else if (adaptive_token_mask.store_type == StoreType::kAccepted) {
+        const auto& leading_counts = *loop_info->lookup->leading_counts;
+        for (auto idx : adaptive_token_mask.accepted_indices) {
+          if (leading_counts[idx] <= loop_remaining) {
+            tmp_accepted_bitset_.Set(sorted_decoded_vocab[idx].first, true);
+          }
+        }
+      }
+      if (!has_char_budget_rules_) {
+        if (loop_info->direct_atomic_accepted_bitset.has_value()) {
+          tmp_accepted_bitset_ |= *loop_info->direct_atomic_accepted_bitset;
+        } else {
+          for (int32_t tid : loop_info->direct_token_accepted_ids) {
+            tmp_accepted_bitset_.Set(tid, true);
+          }
+        }
+      }
+    } else if (adaptive_token_mask.store_type == StoreType::kAcceptedBitset) {
       tmp_accepted_bitset_ |= adaptive_token_mask.accepted_bitset;
     } else if (adaptive_token_mask.store_type == StoreType::kAccepted) {
       for (auto idx : adaptive_token_mask.accepted_indices) {
@@ -2057,8 +2105,12 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
   }
 
   const auto& token_char_counts = tokenizer_info_.ImplPtr()->GetTokenCharCounts();
-  for (const auto& [state, adaptive_token_mask_pointer] : latest_states_with_masks) {
-    const auto& adaptive_token_mask = *adaptive_token_mask_pointer;
+  const auto& tid_to_sorted = tokenizer_info_.ImplPtr()->GetTokenIdToSortedVocabIndex();
+  for (const auto& entry : latest_states_with_masks) {
+    const auto& state = entry.state;
+    const auto& adaptive_token_mask = *entry.mask;
+    const BoundedCharLoopStateInfo* loop_info = entry.loop_info;
+    const int32_t loop_remaining = entry.loop_remaining;
 
     // For each ParserState, we will check every uncertain token and put them into the accepted or
     // rejected list.
@@ -2071,150 +2123,231 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
 
     tmp_rejected_indices_delta_.clear();
 
-    // Examine only the current one ParserState
-    PushOneStateToCheck(state);
-    bool track_temporary_input = has_char_budget_rules_ && has_budget_marker_rules_;
-    int32_t saved_temporary_input_start_row = -1;
-    std::string saved_temporary_input_bytes;
-    if (track_temporary_input) {
-      saved_temporary_input_start_row = temporary_input_start_row_;
-      saved_temporary_input_bytes = std::move(temporary_input_bytes_);
-      temporary_input_start_row_ = scanable_state_history_.size() - 1;
-      temporary_input_bytes_.clear();
+    const std::vector<int32_t>* uncertain_indices_ptr = &adaptive_token_mask.uncertain_indices;
+    if (loop_info != nullptr && !loop_info->non_loop_disjoint) {
+      // Case B: a non-loop 0-byte continuation from this state may also consume bytes in the
+      // loop's character class (e.g. adjacent loops or rule-end completion). Tokens with
+      // leading_count <= loop_remaining were accepted above; replay those with > loop_remaining.
+      tmp_extra_uncertain_indices_ = adaptive_token_mask.uncertain_indices;
+      if (adaptive_token_mask.store_type == StoreType::kAccepted) {
+        const auto& leading_counts = *loop_info->lookup->leading_counts;
+        for (auto idx : adaptive_token_mask.accepted_indices) {
+          if (leading_counts[idx] > loop_remaining &&
+              !tmp_accepted_bitset_[sorted_decoded_vocab[idx].first]) {
+            tmp_extra_uncertain_indices_.push_back(idx);
+          }
+        }
+      } else if (adaptive_token_mask.store_type == StoreType::kAcceptedBitset) {
+        const auto& allowed_le = *loop_info->lookup->allowed_le_bitsets[loop_remaining];
+        adaptive_token_mask.accepted_bitset.ForEachBitInDifference(
+            allowed_le,
+            [&](int token_id) {
+              if (!tmp_accepted_bitset_[token_id]) {
+                int32_t sidx = tid_to_sorted[token_id];
+                if (sidx >= 0) {
+                  tmp_extra_uncertain_indices_.push_back(sidx);
+                }
+              }
+            }
+        );
+      }
+      std::sort(tmp_extra_uncertain_indices_.begin(), tmp_extra_uncertain_indices_.end());
+      tmp_extra_uncertain_indices_.erase(
+          std::unique(tmp_extra_uncertain_indices_.begin(), tmp_extra_uncertain_indices_.end()),
+          tmp_extra_uncertain_indices_.end()
+      );
+      uncertain_indices_ptr = &tmp_extra_uncertain_indices_;
     }
 
-    const std::string* prev_token = nullptr;
-    int prev_matched_size = 0;
+    const auto& uncertain_indices = *uncertain_indices_ptr;
     if (debug_print) {
       XGRAMMAR_LOG(INFO) << "The ParserState is " << state << ", the mask is "
                          << adaptive_token_mask.Print(tokenizer_info_);
     }
-    int last_rejected_uncertain_range = 0;
-    const auto& uncertain_indices = adaptive_token_mask.uncertain_indices;
-    for (auto token_it = uncertain_indices.begin(); token_it != uncertain_indices.end();) {
-      const auto cur_token_idx = *token_it++;
-      // Check if the current token is already accepted. If it is, we can skip it.
-      if (tmp_accepted_bitset_[sorted_decoded_vocab[cur_token_idx].first]) {
-        continue;
+
+    if (!uncertain_indices.empty()) {
+      // Examine only the current one ParserState
+      PushOneStateToCheck(state);
+      bool track_temporary_input = has_char_budget_rules_ && has_budget_marker_rules_;
+      int32_t saved_temporary_input_start_row = -1;
+      std::string saved_temporary_input_bytes;
+      if (track_temporary_input) {
+        saved_temporary_input_start_row = temporary_input_start_row_;
+        saved_temporary_input_bytes = std::move(temporary_input_bytes_);
+        temporary_input_start_row_ = scanable_state_history_.size() - 1;
+        temporary_input_bytes_.clear();
       }
 
-      // Check if the current token is in the rejected range. i.e. check if the current token
-      // is on the subtree of the rejected token.
-      if (cur_token_idx < last_rejected_uncertain_range) {
-        if (adaptive_token_mask.store_type == StoreType::kRejected) {
-          tmp_rejected_indices_delta_.push_back(cur_token_idx);
-        } else {
-          // Accepted-list/bitset masks need no per-token record for a rejected subtree.
-          // Sorted, distinct indices bound the number of remaining tokens in this subtree.
-          const auto search_size = std::min<int64_t>(
-              uncertain_indices.end() - token_it, last_rejected_uncertain_range - cur_token_idx - 1
-          );
-          token_it =
-              std::lower_bound(token_it, token_it + search_size, last_rejected_uncertain_range);
-        }
-        continue;
-      }
-
-      const auto& cur_token = sorted_decoded_vocab[cur_token_idx].second;
-      bool accepted = !cur_token.empty() || !has_char_budget_rules_;
-
-      // Step 2.1. Find the longest common prefix with the accepted part of the previous token.
-      // We can reuse the previous matched size to avoid unnecessary matching.
-      if (prev_token) {
-        int lcp_len = std::mismatch(
-                          cur_token.begin(), cur_token.end(), prev_token->begin(), prev_token->end()
-                      )
-                          .first -
-                      cur_token.begin();
-        if (lcp_len > prev_matched_size) {
-          last_rejected_uncertain_range = subtree_range[cur_token_idx];
-          accepted = false;
-        } else if (lcp_len < prev_matched_size) {
-          PopLastStates(prev_matched_size - lcp_len);
-          if (track_temporary_input) {
-            temporary_input_bytes_.resize(lcp_len);
+      const std::string* prev_token = nullptr;
+      int prev_matched_size = 0;
+      int last_rejected_uncertain_range = 0;
+      const auto* loop_leading_counts =
+          (loop_info != nullptr && loop_info->non_loop_disjoint)
+              ? loop_info->lookup->leading_counts.get()
+              : nullptr;
+      bool state_has_direct_token_edge = false;
+      if (grammar_->has_token_edges && state.rule_id >= 0) {
+        if (loop_info != nullptr) {
+          state_has_direct_token_edge = loop_info->has_direct_token_edge;
+        } else if (has_char_budget_rules_) {
+          for (const auto& edge : grammar_->complete_fsm.GetEdges(state.element_id)) {
+            if (edge.IsToken() || edge.IsExcludeToken()) {
+              state_has_direct_token_edge = true;
+              break;
+            }
           }
         }
-        prev_matched_size = std::min(prev_matched_size, lcp_len);
       }
+      for (auto token_it = uncertain_indices.begin(); token_it != uncertain_indices.end();) {
+        const auto cur_token_idx = *token_it++;
+        // Check if the current token is already accepted. If it is, we can skip it.
+        if (tmp_accepted_bitset_[sorted_decoded_vocab[cur_token_idx].first]) {
+          continue;
+        }
+        if (loop_leading_counts != nullptr && (*loop_leading_counts)[cur_token_idx] > loop_remaining) {
+          continue;
+        }
 
-      // Step 2.2. Find if the current token is accepted or rejected.
-      if (accepted) {
-        for (int j = prev_matched_size; j < static_cast<int>(cur_token.size()); ++j) {
-          bool byte_accepted = has_char_budget_rules_
-                                   ? AdvanceWithCharacterBudget(static_cast<uint8_t>(cur_token[j]))
-                                   : Advance(static_cast<uint8_t>(cur_token[j]));
-          if (!byte_accepted) {
+        // Check if the current token is in the rejected range. i.e. check if the current token
+        // is on the subtree of the rejected token.
+        if (cur_token_idx < last_rejected_uncertain_range) {
+          if (adaptive_token_mask.store_type == StoreType::kRejected) {
+            tmp_rejected_indices_delta_.push_back(cur_token_idx);
+          } else {
+            // Accepted-list/bitset masks need no per-token record for a rejected subtree.
+            // Sorted, distinct indices bound the number of remaining tokens in this subtree.
+            const auto search_size = std::min<int64_t>(
+                uncertain_indices.end() - token_it,
+                last_rejected_uncertain_range - cur_token_idx - 1
+            );
+            token_it =
+                std::lower_bound(token_it, token_it + search_size, last_rejected_uncertain_range);
+          }
+          continue;
+        }
+
+        const auto& cur_token = sorted_decoded_vocab[cur_token_idx].second;
+        bool accepted = !cur_token.empty() || !has_char_budget_rules_;
+
+        // Step 2.1. Find the longest common prefix with the accepted part of the previous token.
+        // We can reuse the previous matched size to avoid unnecessary matching.
+        if (prev_token) {
+          int lcp_len = std::mismatch(
+                            cur_token.begin(),
+                            cur_token.end(),
+                            prev_token->begin(),
+                            prev_token->end()
+                        )
+                            .first -
+                        cur_token.begin();
+          if (lcp_len > prev_matched_size) {
             last_rejected_uncertain_range = subtree_range[cur_token_idx];
             accepted = false;
-            break;
+          } else if (lcp_len < prev_matched_size) {
+            PopLastStates(prev_matched_size - lcp_len);
+            if (track_temporary_input) {
+              temporary_input_bytes_.resize(lcp_len);
+            }
           }
-          if (track_temporary_input) {
-            temporary_input_bytes_.push_back(cur_token[j]);
-          }
-          prev_matched_size = j + 1;
+          prev_matched_size = std::min(prev_matched_size, lcp_len);
         }
-      }
 
-      // The first bytes may finish a literal before a token-level free-text region, which takes
-      // the whole token from there. The longer tokens under this one may be taken even when this
-      // one is excluded, so they are checked one by one instead of being skipped with it.
-      if (!accepted && !has_char_budget_rules_ &&
-          FindMidTokenExcludeEdgeRow(prev_matched_size, -1)) {
-        accepted = FindMidTokenExcludeEdgeRow(
-                       prev_matched_size, sorted_decoded_vocab[cur_token_idx].first
-                   ) > 0;
-        last_rejected_uncertain_range = cur_token_idx + 1;
-      }
-
-      bool retried_atomically = false;
-      if (!accepted && has_char_budget_rules_ && grammar_->has_token_edges) {
-        // Retry through Token/ExcludeToken edges in place: rebuild the single-state row, run the
-        // atomic path, then rebuild it again so trial-time enforcement does not leak. A full
-        // matcher copy here made every mask O(generated length).
-        retried_atomically = true;
-        PopLastStates(prev_matched_size + 1);
-        if (track_temporary_input) {
-          temporary_input_bytes_.clear();
-        }
-        PushOneStateToCheck(state);
-        const bool saved_capture_recording = capture_recording_;
-        const bool saved_record_relaxation = record_char_budget_relaxation_;
-        capture_recording_ = false;
-        record_char_budget_relaxation_ = false;
-        accepted = AdvanceAtomicTokenWithCharacterBudget(
-            sorted_decoded_vocab[cur_token_idx].first, token_char_counts[cur_token_idx]
-        );
-        capture_recording_ = saved_capture_recording;
-        record_char_budget_relaxation_ = saved_record_relaxation;
-        PopLastStates(accepted ? 2 : 1);
-        PushOneStateToCheck(state);
-        prev_matched_size = 0;
+        // Step 2.2. Find if the current token is accepted or rejected.
         if (accepted) {
+          for (int j = prev_matched_size; j < static_cast<int>(cur_token.size()); ++j) {
+            bool byte_accepted = has_char_budget_rules_
+                                     ? AdvanceWithCharacterBudget(static_cast<uint8_t>(cur_token[j]))
+                                     : Advance(static_cast<uint8_t>(cur_token[j]));
+            if (!byte_accepted) {
+              last_rejected_uncertain_range = subtree_range[cur_token_idx];
+              accepted = false;
+              break;
+            }
+            if (track_temporary_input) {
+              temporary_input_bytes_.push_back(cur_token[j]);
+            }
+            prev_matched_size = j + 1;
+          }
+        }
+
+        // The first bytes may finish a literal before a token-level free-text region, which takes
+        // the whole token from there. The longer tokens under this one may be taken even when this
+        // one is excluded, so they are checked one by one instead of being skipped with it.
+        if (!accepted && !has_char_budget_rules_ &&
+            FindMidTokenExcludeEdgeRow(prev_matched_size, -1)) {
+          accepted = FindMidTokenExcludeEdgeRow(
+                         prev_matched_size, sorted_decoded_vocab[cur_token_idx].first
+                     ) > 0;
           last_rejected_uncertain_range = cur_token_idx + 1;
         }
+
+        if (!accepted && !has_char_budget_rules_ && state_has_direct_token_edge) {
+          const int32_t cur_tid = sorted_decoded_vocab[cur_token_idx].first;
+          const auto& edges = grammar_->complete_fsm.GetEdges(state.element_id);
+          for (const auto& edge : edges) {
+            if ((edge.IsToken() &&
+                 grammar_->complete_fsm.GetTokenEdgeInfo(edge.GetAuxIndex()).Contains(cur_tid)) ||
+                (edge.IsExcludeToken() &&
+                 grammar_->complete_fsm.GetExcludeTokenEdgeInfo(edge.GetAuxIndex())
+                     .Accepts(cur_tid))) {
+              accepted = true;
+              break;
+            }
+          }
+          // Direct kToken/kExcludeToken edges match by token ID rather than byte prefix, so a
+          // byte-rejected prefix token must never prune longer tokens in its trie subtree.
+          last_rejected_uncertain_range = cur_token_idx + 1;
+        }
+
+        bool retried_atomically = false;
+        if (!accepted && has_char_budget_rules_ && grammar_->has_token_edges) {
+          // Retry through Token/ExcludeToken edges in place: rebuild the single-state row, run the
+          // atomic path, then rebuild it again so trial-time enforcement does not leak. A full
+          // matcher copy here made every mask O(generated length).
+          retried_atomically = true;
+          PopLastStates(prev_matched_size + 1);
+          if (track_temporary_input) {
+            temporary_input_bytes_.clear();
+          }
+          PushOneStateToCheck(state);
+          const bool saved_capture_recording = capture_recording_;
+          const bool saved_record_relaxation = record_char_budget_relaxation_;
+          capture_recording_ = false;
+          record_char_budget_relaxation_ = false;
+          accepted = AdvanceAtomicTokenWithCharacterBudget(
+              sorted_decoded_vocab[cur_token_idx].first, token_char_counts[cur_token_idx]
+          );
+          capture_recording_ = saved_capture_recording;
+          record_char_budget_relaxation_ = saved_record_relaxation;
+          PopLastStates(accepted ? 2 : 1);
+          PushOneStateToCheck(state);
+          prev_matched_size = 0;
+          if (accepted || state_has_direct_token_edge) {
+            last_rejected_uncertain_range = cur_token_idx + 1;
+          }
+        }
+
+        // Step 2.3. Push the result to the delta list.
+        if (adaptive_token_mask.store_type == StoreType::kAcceptedBitset ||
+            adaptive_token_mask.store_type == StoreType::kAccepted) {
+          if (accepted) {
+            tmp_accepted_bitset_.Set(sorted_decoded_vocab[cur_token_idx].first, true);
+          }
+        } else {
+          if (!accepted) {
+            tmp_rejected_indices_delta_.push_back(cur_token_idx);
+          }
+        }
+
+        // The retry dropped this token's rows, so its prefix cannot be reused.
+        prev_token = retried_atomically ? nullptr : &cur_token;
       }
 
-      // Step 2.3. Push the result to the delta list.
-      if (adaptive_token_mask.store_type == StoreType::kAcceptedBitset ||
-          adaptive_token_mask.store_type == StoreType::kAccepted) {
-        if (accepted) {
-          tmp_accepted_bitset_.Set(sorted_decoded_vocab[cur_token_idx].first, true);
-        }
-      } else {
-        if (!accepted) {
-          tmp_rejected_indices_delta_.push_back(cur_token_idx);
-        }
+      PopLastStates(prev_matched_size + 1);
+      if (track_temporary_input) {
+        temporary_input_start_row_ = saved_temporary_input_start_row;
+        temporary_input_bytes_ = std::move(saved_temporary_input_bytes);
       }
-
-      // The retry dropped this token's rows, so its prefix cannot be reused.
-      prev_token = retried_atomically ? nullptr : &cur_token;
-    }
-
-    PopLastStates(prev_matched_size + 1);
-    if (track_temporary_input) {
-      temporary_input_start_row_ = saved_temporary_input_start_row;
-      temporary_input_bytes_ = std::move(saved_temporary_input_bytes);
     }
     // Step 3. Update the accepted_indices or rejected_indices
     if (adaptive_token_mask.store_type == StoreType::kRejected) {
@@ -2280,6 +2413,23 @@ std::string GrammarMatcher::Impl::FindJumpForwardString() {
         if (edge.IsToken() || edge.IsExcludeToken()) {
           can_find_next_char = false;
           break;
+        }
+        if (edge.IsBoundedCharLoop()) {
+          const auto info = fsm.GetFsm().GetFsm().GetBoundedCharLoopEdgeInfo(edge.GetAuxIndex());
+          if (state.repeat_count < info.Upper()) {
+            const int single_ch = info.SingleCharOrMinusOne();
+            if (single_ch < 0) {
+              can_find_next_char = false;
+              break;
+            }
+            if (next_char == -1) {
+              next_char = single_ch;
+            } else if (next_char != single_ch) {
+              can_find_next_char = false;
+              break;
+            }
+          }
+          continue;
         }
         if (!edge.IsCharRange()) {
           continue;

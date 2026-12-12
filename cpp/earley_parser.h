@@ -625,6 +625,13 @@ class EarleyParser {
   );
 
   /*!
+   * \brief Advance the parser to the next state, when the element is kCharacterClassBounded.
+   */
+  void AdvanceCharacterClassBounded(
+      const ParserState& state, const uint8_t ch, const GrammarExpr& sub_sequence
+  );
+
+  /*!
    * \brief Advance the parser to the next state, with the sequence is kTagDispatch.
    * \param state The state to be advanced.
    * \param ch The character to be advanced.

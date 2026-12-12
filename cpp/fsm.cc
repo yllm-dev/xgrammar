@@ -84,6 +84,10 @@ class FSMImplBase {
     return {edge_aux_data_.data() + idx};
   }
 
+  BoundedCharLoopEdgeRef GetBoundedCharLoopEdgeInfo(int32_t idx) const {
+    return {edge_aux_data_.data() + idx};
+  }
+
  protected:
   ContainerType edges_;
   std::vector<int32_t> edge_aux_data_;
@@ -133,6 +137,10 @@ std::string FSMImplBase<ContainerType>::EdgesToString(std::optional<std::vector<
           result += std::to_string(info.TokenIds()[k]);
         }
         result += ")->" + std::to_string(edge.target);
+      } else if (edge.min == FSMEdge::EdgeType::kBoundedCharLoop) {
+        auto info = GetBoundedCharLoopEdgeInfo(edge.max);
+        result += "BoundedCharLoop(upper=" + std::to_string(info.Upper()) + ")->" +
+                  std::to_string(edge.target);
       }
       if (j < static_cast<int>(edges.size()) - 1) {
         result += ", ";
@@ -288,6 +296,24 @@ class FSM::Impl : public FSMImplBase<std::vector<std::vector<FSMEdge>>> {
       edge_aux_data_.push_back(id);
     }
     edges_[from].push_back(FSMEdge(FSMEdge::EdgeType::kExcludeToken, aux_index, to));
+  }
+
+  void AddBoundedCharLoopEdge(
+      int state, int32_t upper, const std::array<uint32_t, 4>& char_mask
+  ) {
+    XGRAMMAR_DCHECK(state >= 0 && state < static_cast<int>(edges_.size()));
+    XGRAMMAR_CHECK(upper >= 1) << "Bounded char loop upper bound must be >= 1, got " << upper;
+    XGRAMMAR_CHECK((char_mask[0] | char_mask[1] | char_mask[2] | char_mask[3]) != 0)
+        << "Bounded char loop character mask must not be empty";
+    XGRAMMAR_CHECK(edge_aux_data_.size() + 5 <= static_cast<size_t>(INT32_MAX))
+        << "edge_aux_data_ overflow: too many auxiliary data entries";
+    int32_t aux_index = static_cast<int32_t>(edge_aux_data_.size());
+    edge_aux_data_.reserve(edge_aux_data_.size() + 5);
+    edge_aux_data_.push_back(upper);
+    for (int i = 0; i < 4; ++i) {
+      edge_aux_data_.push_back(static_cast<int32_t>(char_mask[i]));
+    }
+    edges_[state].push_back(FSMEdge(FSMEdge::EdgeType::kBoundedCharLoop, aux_index, state));
   }
 
   void AddFSM(const FSM& fsm, std::vector<int>* state_mapping);
@@ -499,6 +525,12 @@ void FSM::AddExcludeTokenEdge(int from, int to, const std::vector<int32_t>& toke
   pimpl_->AddExcludeTokenEdge(from, to, token_ids);
 }
 
+void FSM::AddBoundedCharLoopEdge(
+    int state, int32_t upper, const std::array<uint32_t, 4>& char_mask
+) {
+  pimpl_->AddBoundedCharLoopEdge(state, upper, char_mask);
+}
+
 const std::vector<int32_t>& FSM::GetEdgeAuxData() const { return pimpl_->GetEdgeAuxData(); }
 
 void FSM::SetEdgeAuxData(std::vector<int32_t> data) { pimpl_->SetEdgeAuxData(std::move(data)); }
@@ -509,6 +541,10 @@ TokenEdgeRef FSM::GetTokenEdgeInfo(int32_t idx) const { return pimpl_->GetTokenE
 
 ExcludeTokenEdgeRef FSM::GetExcludeTokenEdgeInfo(int32_t idx) const {
   return pimpl_->GetExcludeTokenEdgeInfo(idx);
+}
+
+BoundedCharLoopEdgeRef FSM::GetBoundedCharLoopEdgeInfo(int32_t idx) const {
+  return pimpl_->GetBoundedCharLoopEdgeInfo(idx);
 }
 
 void FSM::AddFSM(const FSM& fsm, std::vector<int>* state_mapping) {
@@ -601,24 +637,49 @@ class CompactFSM::Impl : public FSMImplBase<Compact2DArray<FSMEdge>> {
   std::optional<std::string> Validate() const {
     const int64_t aux_size = edge_aux_data_.size();
     for (int state = 0; state < NumStates(); ++state) {
+      int bounded_loop_count = 0;
+      bool has_repeat_ref = false;
       for (const auto& edge : edges_[state]) {
         if (edge.target < 0 || edge.target >= NumStates()) {
           return "Edge target " + std::to_string(edge.target) + " is out of range";
         }
+        if (edge.IsRepeatRef()) {
+          has_repeat_ref = true;
+        }
         if (!edge.IsAuxEdge()) {
           continue;
         }
-        // A repeat edge owns 3 aux elements; a token edge owns a count followed by count ids.
+        // A repeat edge owns 3 aux elements; a bounded char loop edge owns 5 aux elements;
+        // a token edge owns a count followed by count ids.
         const int64_t idx = edge.max;
         bool in_range = idx >= 0 && idx < aux_size;
         if (in_range && edge.IsRepeatRef()) {
           in_range = idx + 3 <= aux_size;
+        } else if (in_range && edge.IsBoundedCharLoop()) {
+          ++bounded_loop_count;
+          if (edge.target != state) {
+            return "Bounded char loop edge must be a self-loop";
+          }
+          in_range = idx + 5 <= aux_size;
+          if (in_range) {
+            const int32_t upper = edge_aux_data_[idx];
+            const uint32_t mask_or = static_cast<uint32_t>(edge_aux_data_[idx + 1]) |
+                                     static_cast<uint32_t>(edge_aux_data_[idx + 2]) |
+                                     static_cast<uint32_t>(edge_aux_data_[idx + 3]) |
+                                     static_cast<uint32_t>(edge_aux_data_[idx + 4]);
+            if (upper < 1 || mask_or == 0) {
+              return "Bounded char loop edge has invalid upper bound or empty mask";
+            }
+          }
         } else if (in_range) {
           in_range = edge_aux_data_[idx] >= 0 && idx + 1 + edge_aux_data_[idx] <= aux_size;
         }
         if (!in_range) {
           return "Edge aux index " + std::to_string(idx) + " is out of range";
         }
+      }
+      if (bounded_loop_count > 1 || (bounded_loop_count > 0 && has_repeat_ref)) {
+        return "State " + std::to_string(state) + " violates bounded char loop invariant";
       }
     }
     if (edge_num_ != ComputeEdgeNum(edges_)) {
@@ -854,6 +915,10 @@ TokenEdgeRef CompactFSM::GetTokenEdgeInfo(int32_t idx) const {
 
 ExcludeTokenEdgeRef CompactFSM::GetExcludeTokenEdgeInfo(int32_t idx) const {
   return pimpl_->GetExcludeTokenEdgeInfo(idx);
+}
+
+BoundedCharLoopEdgeRef CompactFSM::GetBoundedCharLoopEdgeInfo(int32_t idx) const {
+  return pimpl_->GetBoundedCharLoopEdgeInfo(idx);
 }
 
 picojson::value SerializeJSONValue(const CompactFSM& value) {
@@ -1265,8 +1330,8 @@ bool FSMWithStartEnd::IsDFA() {
     character_transitions.reset();
     rule_transitions.clear();
     for (const auto& edge : edges) {
-      if (edge.IsEpsilon()) {
-        return false;  // Epsilon transitions are not allowed in DFA.
+      if (edge.IsEpsilon() || edge.IsBoundedCharLoop()) {
+        return false;  // Epsilon and stateful bounded-loop edges are not allowed in DFA.
       }
       if (edge.IsCharRange()) {
         for (int i = edge.min; i <= edge.max; ++i) {
@@ -1303,15 +1368,39 @@ FSMWithStartEnd FSMWithStartEnd::SimplifyEpsilon(int max_num_states) const {
   std::vector<int> in_degree(NumStates(), 0);
   std::vector<std::pair<int32_t, int32_t>> epsilon_edges;
 
-  std::vector<bool> has_exclude_token(NumStates(), false);
+  std::vector<bool> class_has_exclude_token(NumStates(), false);
+  std::vector<bool> class_has_repeat_ref(NumStates(), false);
+  std::vector<bool> class_has_bounded_loop(NumStates(), false);
   for (int i = 0; i < NumStates(); i++) {
     for (const auto& edge : fsm_->GetEdges(i)) {
       if (edge.IsExcludeToken()) {
-        has_exclude_token[i] = true;
-        break;
+        class_has_exclude_token[i] = true;
+      } else if (edge.IsRepeatRef()) {
+        class_has_repeat_ref[i] = true;
+      } else if (edge.IsBoundedCharLoop()) {
+        class_has_bounded_loop[i] = true;
       }
     }
   }
+
+  auto rep_of = [&](int s) { return union_find_set.Count(s) ? union_find_set.Find(s) : s; };
+  auto merge_classes = [&](int a, int b) {
+    int ra = rep_of(a);
+    int rb = rep_of(b);
+    if (ra == rb) {
+      return;
+    }
+    bool ex = class_has_exclude_token[ra] || class_has_exclude_token[rb];
+    bool rr = class_has_repeat_ref[ra] || class_has_repeat_ref[rb];
+    bool bl = class_has_bounded_loop[ra] || class_has_bounded_loop[rb];
+    union_find_set.Add(ra);
+    union_find_set.Add(rb);
+    union_find_set.Union(ra, rb);
+    int r = union_find_set.Find(ra);
+    class_has_exclude_token[r] = ex;
+    class_has_repeat_ref[r] = rr;
+    class_has_bounded_loop[r] = bl;
+  };
 
   for (int i = 0; i < NumStates(); i++) {
     const auto& edges = fsm_->GetEdges(i);
@@ -1322,11 +1411,16 @@ FSMWithStartEnd FSMWithStartEnd::SimplifyEpsilon(int max_num_states) const {
         // accepting a into a non-accepting b: the merged state would be accepting, so other
         // paths reaching b would be wrongly accepted. (If b is accepting, a effectively
         // accepts already via the epsilon edge, so merging is safe.)
-        if (edges.size() == 1 && !has_exclude_token[i] && !has_exclude_token[edge.target] &&
-            (!IsEndState(i) || IsEndState(edge.target))) {
-          union_find_set.Add(i);
-          union_find_set.Add(edge.target);
-          union_find_set.Union(i, edge.target);
+        int ri = rep_of(i);
+        int rt = rep_of(edge.target);
+        bool can_merge = edges.size() == 1 && !class_has_exclude_token[ri] &&
+                         !class_has_exclude_token[rt] &&
+                         !(class_has_bounded_loop[ri] && class_has_bounded_loop[rt]) &&
+                         !(class_has_bounded_loop[ri] && class_has_repeat_ref[rt]) &&
+                         !(class_has_repeat_ref[ri] && class_has_bounded_loop[rt]) &&
+                         (!IsEndState(i) || IsEndState(edge.target));
+        if (can_merge) {
+          merge_classes(i, edge.target);
           in_degree[edge.target]--;  // Remove the inward edge since a and b are merged.
         } else {
           // Otherwise, we store it to check for the second merge rule.
@@ -1352,13 +1446,14 @@ FSMWithStartEnd FSMWithStartEnd::SimplifyEpsilon(int max_num_states) const {
 
   // a --> epsilon --> b, and b doesn't have other inward edges.
   for (const auto& [from_raw, to_raw] : epsilon_edges) {
-    const int& from = equiv_node[from_raw];
-    const int& to = equiv_node[to_raw];
-    if (in_degree[to] == 1 && equiv_node[GetStart()] != to && !has_exclude_token[from_raw] &&
-        !has_exclude_token[to_raw]) {
-      union_find_set.Add(from);
-      union_find_set.Add(to);
-      union_find_set.Union(from, to);
+    const int from = equiv_node[from_raw];
+    const int to = equiv_node[to_raw];
+    const int rf = rep_of(from);
+    const int rt = rep_of(to);
+    if (rf != rt && in_degree[to] == 1 && equiv_node[GetStart()] != to &&
+        !class_has_exclude_token[rf] && !class_has_exclude_token[rt] &&
+        !class_has_repeat_ref[rf] && !class_has_repeat_ref[rt] && !class_has_bounded_loop[rt]) {
+      merge_classes(from, to);
     }
   }
 
@@ -1444,10 +1539,14 @@ FSMWithStartEnd FSMWithStartEnd::MergeEquivalentStates(int max_result_num_states
     // First pass: count row sizes for the incoming/outgoing CSR arrays.
     incoming_row_sizes.assign(n, 0);
     outgoing_row_sizes.assign(n, 0);
+    std::vector<bool> has_bounded_loop(n, false);
     for (int source = 0; source < n; ++source) {
       const auto& edges = result.GetFsm().GetEdges(source);
       outgoing_row_sizes[source] = static_cast<int32_t>(edges.size());
       for (const auto& edge : edges) {
+        if (edge.IsBoundedCharLoop()) {
+          has_bounded_loop[source] = true;
+        }
         ++incoming_row_sizes[edge.target];
       }
     }
@@ -1507,7 +1606,8 @@ FSMWithStartEnd FSMWithStartEnd::MergeEquivalentStates(int max_result_num_states
     for (int i = 0; i < n; i++) {
       // The start state is also entered without taking any edge, so it is never equivalent to
       // a state that is only reached through the start state's own self-loop label.
-      if (incoming_distinct_count[i] != 1 || union_find_set.Count(i) || i == result.GetStart()) {
+      if (incoming_distinct_count[i] != 1 || union_find_set.Count(i) || i == result.GetStart() ||
+          has_bounded_loop[i]) {
         continue;
       }
       int previous_state = single_incoming_source[i];
@@ -1523,7 +1623,7 @@ FSMWithStartEnd FSMWithStartEnd::MergeEquivalentStates(int max_result_num_states
         auto edges_to_sibling = siblings.Slice(group_begin, group_end);
         group_begin = group_end;
         if (sibling <= i || incoming_distinct_count[sibling] != 1 || sibling == result.GetStart() ||
-            result.IsEndState(sibling) != result.IsEndState(i)) {
+            has_bounded_loop[sibling] || result.IsEndState(sibling) != result.IsEndState(i)) {
           continue;
         }
         // Check if the edges from previous_state to i and sibling are the same.
@@ -1563,7 +1663,7 @@ FSMWithStartEnd FSMWithStartEnd::MergeEquivalentStates(int max_result_num_states
         }
         continue;  // Skip states with no successors.
       }
-      if (outgoing_count != 1 || union_find_set.Count(i)) {
+      if (outgoing_count != 1 || union_find_set.Count(i) || has_bounded_loop[i]) {
         continue;  // Skip states with multiple successors.
       }
       int next_state = single_outgoing_target[i];
@@ -1578,7 +1678,7 @@ FSMWithStartEnd FSMWithStartEnd::MergeEquivalentStates(int max_result_num_states
         // Avoid chaining a Case 2 merge onto a state already merged earlier in this iteration
         // (typically by Case 1), which can over-merge via transitive closure.
         if (sibling <= i || union_find_set.Count(sibling) ||
-            outgoing_distinct_count[sibling] != 1 ||
+            outgoing_distinct_count[sibling] != 1 || has_bounded_loop[sibling] ||
             result.IsEndState(i) != result.IsEndState(sibling)) {
           continue;
         }
@@ -1778,6 +1878,13 @@ Result<FSMWithStartEnd> FSMWithStartEnd::MinimizeDFA(int max_num_states) const {
 Result<FSMWithStartEnd> FSMWithStartEnd::ToDFA(int max_num_states) const {
   if (NumStates() > max_num_states) {
     return ResultErr("The number of states exceeds the limit.");
+  }
+  for (int i = 0; i < NumStates(); ++i) {
+    for (const auto& edge : fsm_->GetEdges(i)) {
+      if (edge.IsBoundedCharLoop()) {
+        return ResultErr("ToDFA does not support bounded char loop edges.");
+      }
+    }
   }
   FSMWithStartEnd dfa(FSM(0), 0, std::vector<int32_t>(), true);
   std::vector<std::unordered_set<int>> closures;

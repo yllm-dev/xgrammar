@@ -163,6 +163,34 @@ class DynamicBitset {
     return *this;
   }
 
+  /*! \brief Perform a fused bitwise OR with the intersection of two bitsets: *this |= (a & b). */
+  void OrWithIntersection(const DynamicBitset& a, const DynamicBitset& b) {
+    XGRAMMAR_DCHECK(buffer_size_ <= a.buffer_size_ && buffer_size_ <= b.buffer_size_);
+    for (int i = 0; i < buffer_size_; ++i) {
+      data_[i] |= (a.data_[i] & b.data_[i]);
+    }
+  }
+
+  /*! \brief Invoke fn(bit_index) for every bit set in *this that is NOT set in subtract. */
+  template <typename Fn>
+  void ForEachBitInDifference(const DynamicBitset& subtract, Fn&& fn) const {
+    XGRAMMAR_DCHECK(buffer_size_ <= subtract.buffer_size_);
+    for (int i = 0; i < buffer_size_; ++i) {
+      uint32_t word = data_[i] & ~subtract.data_[i];
+      if (i == buffer_size_ - 1) {
+        int remaining_bits = size_ % BITS_PER_BLOCK;
+        if (remaining_bits != 0) {
+          word &= (static_cast<uint32_t>(1) << remaining_bits) - 1;
+        }
+      }
+      while (word != 0) {
+        int bit = LowestBit(word);
+        fn(i * BITS_PER_BLOCK + bit);
+        word &= word - 1;
+      }
+    }
+  }
+
   int FindFirstOne() const {
     int result = DoFindOneFrom(0);
     return result < size_ ? result : -1;

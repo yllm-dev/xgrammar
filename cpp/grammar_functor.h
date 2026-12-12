@@ -49,6 +49,7 @@ class GrammarFunctor {
     if constexpr (std::is_same<T, void>::value) {
       for (int i = 0; i < static_cast<int>(base_grammar_->NumRules()); ++i) {
         auto rule = base_grammar_->GetRule(i);
+        cur_rule_id_ = i;
         cur_rule_name_ = rule.name;
         VisitExpr(rule.body_expr_id);
         VisitLookaheadAssertion(rule.lookahead_assertion_id);
@@ -64,6 +65,7 @@ class GrammarFunctor {
       }
       for (int i = 0; i < static_cast<int>(base_grammar_->NumRules()); ++i) {
         auto rule = base_grammar_->GetRule(i);
+        cur_rule_id_ = i;
         cur_rule_name_ = rule.name;
         auto new_body_expr_id = VisitExpr(rule.body_expr_id);
         builder_->UpdateRuleBody(i, new_body_expr_id);
@@ -141,6 +143,8 @@ class GrammarFunctor {
         return VisitCharacterClass(grammar_expr);
       case GrammarExprType::kCharacterClassStar:
         return VisitCharacterClassStar(grammar_expr);
+      case GrammarExprType::kCharacterClassBounded:
+        return VisitCharacterClassBounded(grammar_expr);
       case GrammarExprType::kRuleRef:
         return VisitRuleRef(grammar_expr);
       case GrammarExprType::kTagDispatch:
@@ -235,6 +239,11 @@ class GrammarFunctor {
     return VisitElement(grammar_expr);
   }
 
+  /*! \brief Visit a bounded positive ASCII character class GrammarExpr. */
+  virtual T VisitCharacterClassBounded(const GrammarExpr& grammar_expr) {
+    return VisitElement(grammar_expr);
+  }
+
   /*! \brief Visit a rule reference GrammarExpr. */
   virtual T VisitRuleRef(const GrammarExpr& grammar_expr) { return VisitElement(grammar_expr); }
 
@@ -267,6 +276,9 @@ class GrammarFunctor {
   GrammarBuilder* builder_ = nullptr;
 
   GrammarBuilder owned_builder_;
+
+  /*! \brief The id of the current rule being visited. */
+  int32_t cur_rule_id_ = -1;
 
   /*! \brief The name of the current rule being visited. */
   std::string cur_rule_name_;

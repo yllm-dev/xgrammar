@@ -203,6 +203,10 @@ class Grammar::Impl {
     // and is carried through the grammar passes as-is; when GrammarFSMBuilder runs, it is
     // compiled into an automaton via a chunk-level suffix automaton (see SuffixAutomata).
     kSubstring,
+    // data format: [max_repeat_count, lower0, upper0, lower1, upper1, ...]
+    // Bounded 0..max_repeat_count repetition of a positive ASCII character class
+    // (max_repeat_count >= 1, 0 <= lower_i <= upper_i <= 0x7F).
+    kCharacterClassBounded,
   };
 
   /*! \brief The object representing a grammar expr. */
@@ -443,8 +447,16 @@ class Grammar::Impl {
   friend class GrammarCompiler;
 
   friend std::size_t MemorySize(const Impl& impl);
-  friend struct member_trait<Impl>;
+  friend picojson::value SerializeJSONValue(const Impl& impl);
+  friend std::optional<SerializationError> DeserializeJSONValue(
+      Impl* result, const picojson::value& value, const std::string& type_name
+  );
 };
+
+picojson::value SerializeJSONValue(const Grammar::Impl& impl);
+std::optional<SerializationError> DeserializeJSONValue(
+    Grammar::Impl* result, const picojson::value& value, const std::string& type_name = ""
+);
 
 XGRAMMAR_MEMBER_ARRAY(
     Grammar::Impl::Rule,
@@ -467,30 +479,6 @@ XGRAMMAR_MEMBER_ARRAY(
     &Grammar::Impl::SuffixStopInfo::body_rule_id,
     &Grammar::Impl::SuffixStopInfo::marker_rule_id,
     &Grammar::Impl::SuffixStopInfo::stop_capture_name
-);
-
-XGRAMMAR_MEMBER_TABLE(
-    Grammar::Impl,
-    "rules",
-    &Grammar::Impl::rules_,
-    "suffix_stop_infos",
-    &Grammar::Impl::suffix_stop_infos_,
-    "grammar_expr_data",
-    &Grammar::Impl::grammar_expr_data_,
-    "grammar_expr_indptr",
-    &Grammar::Impl::grammar_expr_indptr_,
-    "root_rule_id",
-    &Grammar::Impl::root_rule_id_,
-    "complete_fsm",
-    &Grammar::Impl::complete_fsm,
-    "per_rule_fsms",
-    &Grammar::Impl::per_rule_fsms,
-    "has_token_edges",
-    &Grammar::Impl::has_token_edges,
-    "allow_empty_rule_ids",
-    &Grammar::Impl::allow_empty_rule_ids,
-    "optimized",
-    &Grammar::Impl::optimized
 );
 
 }  // namespace xgrammar

@@ -736,6 +736,13 @@ void GrammarMatcherForTokenMaskCache::GetFirstCharacterMask(std::bitset<256>& fi
       for (int c = edge.min; c <= edge.max; ++c) {
         first_character_mask[c] = true;
       }
+    } else if (edge.IsBoundedCharLoop()) {
+      const auto info = fsm.GetFsm().GetFsm().GetBoundedCharLoopEdgeInfo(edge.GetAuxIndex());
+      for (int c = 0; c < 128; ++c) {
+        if (info.Contains(static_cast<uint8_t>(c))) {
+          first_character_mask[c] = true;
+        }
+      }
     }
   }
 }
@@ -880,6 +887,16 @@ AdaptiveTokenMask GrammarMatcherForTokenMaskCache::GetAdaptiveTokenMask(bool is_
   const auto& token_edge_accepted = GetTokenEdgeAcceptedIndices();
 
   // Byte path: skip tokens already accepted by token edges.
+  bool has_bounded_char_loop = false;
+  for (const auto& edge :
+       grammar_->per_rule_fsms[init_rule_id_]->GetFsm().GetFsm().GetEdges(
+           initial_state_.element_id
+       )) {
+    if (edge.IsBoundedCharLoop()) {
+      has_bounded_char_loop = true;
+      break;
+    }
+  }
   bool rejected_filled;
   if (first_character_mask.none()) {
     rejected_filled = false;
@@ -887,6 +904,11 @@ AdaptiveTokenMask GrammarMatcherForTokenMaskCache::GetAdaptiveTokenMask(bool is_
     rejected_filled = GetTokenMaskWithFirstCharacterCheck(
         first_character_mask, is_root_rule, token_edge_accepted
     );
+  }
+  if (has_bounded_char_loop) {
+    // Bounded char loop states filter accepted tokens at runtime when repeat_count > 0; keep
+    // their masks in explicit accepted form (kAccepted or kAcceptedBitset), never kRejected.
+    rejected_filled = false;
   }
 
   // Token edges are rechecked at runtime when a character budget is present because accepting
@@ -1262,6 +1284,11 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
   if (rule_level_cache_.has_value()) {
     GrammarFSMHasher().Apply(&compiled_grammar_impl->grammar);
   }
+  PopulateBoundedCharLoopInfo(
+      compiled_grammar_impl->grammar,
+      tokenizer_info_,
+      &compiled_grammar_impl->bounded_char_loop_state_info
+  );
   if (enable_dynamic_compilation_) {
     compiled_grammar_impl->tag_dispatch_rule_id_to_second_slicing_bitset =
         std::move(tag_dispatch_rule_id_to_second_slicing_bitset);

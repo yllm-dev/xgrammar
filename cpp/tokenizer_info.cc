@@ -436,6 +436,124 @@ const std::vector<int32_t>& TokenizerInfo::Impl::GetTokenCharCounts() const {
 
 int32_t TokenizerInfo::Impl::GetMaxTokenChars() const { return max_token_chars_; }
 
+std::shared_ptr<const BoundedCharLoopLookup> TokenizerInfo::Impl::GetBoundedCharLoopLookup(
+    const std::array<uint32_t, 4>& char_mask, int32_t upper
+) const {
+  auto contains_byte = [&char_mask](uint8_t byte) -> bool {
+    return byte < 128 && ((char_mask[byte >> 5] >> (byte & 31)) & 1u) != 0;
+  };
+
+  std::lock_guard<std::mutex> lock(bounded_char_class_cache_->mutex);
+  auto& entries = bounded_char_class_cache_->entries;
+  auto it = entries.begin();
+  for (; it != entries.end(); ++it) {
+    if (it->char_mask == char_mask) {
+      if (it != entries.begin()) {
+        entries.splice(entries.begin(), entries, it);
+      }
+      break;
+    }
+  }
+  if (it == entries.end()) {
+    BoundedCharClassCacheEntry new_entry;
+    new_entry.char_mask = char_mask;
+
+    const size_t n = sorted_decoded_vocab_.size();
+    auto counts = std::make_shared<std::vector<uint16_t>>(n, 0);
+    int32_t max_cnt = 0;
+
+    // Only scan lexicographically contiguous byte ranges starting with a byte in char_mask.
+    auto cmp_prefix = [](const std::pair<int32_t, std::string>& item, uint8_t byte) {
+      return item.second.empty() || static_cast<uint8_t>(item.second[0]) < byte;
+    };
+    for (int c = 0; c < 128; ++c) {
+      if (!contains_byte(static_cast<uint8_t>(c))) {
+        continue;
+      }
+      auto lo = std::lower_bound(
+          sorted_decoded_vocab_.begin(), sorted_decoded_vocab_.end(), static_cast<uint8_t>(c),
+          cmp_prefix
+      );
+      auto hi = (c + 1 < 256)
+                    ? std::lower_bound(
+                          lo, sorted_decoded_vocab_.end(), static_cast<uint8_t>(c + 1), cmp_prefix
+                      )
+                    : sorted_decoded_vocab_.end();
+      const size_t start_idx = static_cast<size_t>(lo - sorted_decoded_vocab_.begin());
+      const size_t end_idx = static_cast<size_t>(hi - sorted_decoded_vocab_.begin());
+      for (size_t idx = start_idx; idx < end_idx; ++idx) {
+        const std::string& tok = sorted_decoded_vocab_[idx].second;
+        size_t cnt = 0;
+        while (cnt < tok.size() && contains_byte(static_cast<uint8_t>(tok[cnt]))) {
+          ++cnt;
+        }
+        const int32_t clamped = static_cast<int32_t>(std::min<size_t>(cnt, 65535));
+        (*counts)[idx] = static_cast<uint16_t>(clamped);
+        if (clamped > max_cnt) {
+          max_cnt = clamped;
+          new_entry.token_ids_by_leading_count.resize(static_cast<size_t>(max_cnt) + 1);
+        }
+        if (clamped > 0) {
+          new_entry.token_ids_by_leading_count[clamped].push_back(sorted_decoded_vocab_[idx].first);
+        }
+      }
+    }
+
+    new_entry.leading_counts = std::move(counts);
+    new_entry.max_leading_count = max_cnt;
+
+    if (max_cnt > 0 && vocab_size_ > 0) {
+      auto le0 = std::make_shared<DynamicBitset>(vocab_size_);
+      const auto& cnt_vec = *new_entry.leading_counts;
+      for (size_t idx = 0; idx < n; ++idx) {
+        if (cnt_vec[idx] == 0) {
+          le0->Set(sorted_decoded_vocab_[idx].first, true);
+        }
+      }
+      new_entry.allowed_le_bitsets.push_back(std::move(le0));
+    }
+
+    if (entries.size() >= BoundedCharClassCache::kMaxEntries) {
+      entries.pop_back();
+    }
+    entries.push_front(std::move(new_entry));
+    it = entries.begin();
+  }
+
+  const int32_t needed_count =
+      (vocab_size_ > 0 && it->max_leading_count > 0 && upper > 0)
+          ? std::min(upper, it->max_leading_count)
+          : 0;
+  while (static_cast<int32_t>(it->allowed_le_bitsets.size()) < needed_count) {
+    const int32_t k = static_cast<int32_t>(it->allowed_le_bitsets.size());
+    auto next_bitset = std::make_shared<DynamicBitset>(*it->allowed_le_bitsets.back());
+    if (k < static_cast<int32_t>(it->token_ids_by_leading_count.size())) {
+      for (int32_t tid : it->token_ids_by_leading_count[k]) {
+        next_bitset->Set(tid, true);
+      }
+    }
+    it->allowed_le_bitsets.push_back(std::move(next_bitset));
+  }
+
+  if (it->snapshot != nullptr &&
+      static_cast<int32_t>(it->snapshot->allowed_le_bitsets.size()) == needed_count) {
+    return it->snapshot;
+  }
+
+  auto result = std::make_shared<BoundedCharLoopLookup>();
+  result->leading_counts = it->leading_counts;
+  result->max_leading_count = it->max_leading_count;
+  if (needed_count > 0) {
+    result->allowed_le_bitsets.assign(
+        it->allowed_le_bitsets.begin(), it->allowed_le_bitsets.begin() + needed_count
+    );
+  }
+  if (needed_count == static_cast<int32_t>(it->allowed_le_bitsets.size())) {
+    it->snapshot = result;
+  }
+  return result;
+}
+
 std::string TokenizerInfo::Impl::DumpMetadata() const {
   return DumpMetadataValue().serialize(false);
 }
