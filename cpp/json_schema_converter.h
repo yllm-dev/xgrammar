@@ -294,7 +294,8 @@ class JSONSchemaConverter {
       std::optional<int> max_whitespace_cnt,
       RefResolver ref_resolver = nullptr,
       bool any_order = false,
-      std::vector<std::string> excludes = {}
+      std::vector<std::string> excludes = {},
+      NumberDigitBounds number_digit_bounds = {}
   );
 
   virtual ~JSONSchemaConverter() = default;
@@ -549,6 +550,7 @@ class JSONSchemaConverter {
   // behavior.
   bool any_order_ = false;
   std::vector<std::string> excludes_;
+  NumberDigitBounds number_digit_bounds_;
 
  public:
   // Basic rule names
@@ -589,14 +591,19 @@ class JSONSchemaConverter {
   std::optional<int32_t> whitespace_expr_id_;
 
   // Helper for integer/number range regex generation
-  static std::string GenerateRangeRegex(std::optional<int64_t> start, std::optional<int64_t> end);
+  static std::string GenerateRangeRegex(
+      std::optional<int64_t> start,
+      std::optional<int64_t> end,
+      std::optional<int> max_integer_digits = std::nullopt
+  );
   int32_t GenerateIntegerMultipleOfDFA(int64_t multiple_of, const std::string& rule_name);
   static std::string GenerateFloatRangeRegex(
       std::optional<double> start,
       std::optional<double> end,
       int precision = 6,
       bool exclusive_start = false,
-      bool exclusive_end = false
+      bool exclusive_end = false,
+      std::optional<int> max_integer_digits = std::nullopt
   );
 
  protected:
@@ -630,7 +637,8 @@ Grammar JSONSchemaToGrammar(
     std::optional<int> max_whitespace_cnt = std::nullopt,
     bool any_order = false,
     JSONFormat json_format = JSONFormat::kJSON,
-    std::vector<std::string> excludes = {}
+    std::vector<std::string> excludes = {},
+    NumberDigitBounds number_digit_bounds = {}
 );
 
 // ==================== Public API functions (backward compatible) ====================
@@ -670,7 +678,8 @@ std::string JSONSchemaToEBNF(
     bool strict_mode = true,
     std::optional<int> max_whitespace_cnt = std::nullopt,
     JSONFormat json_format = JSONFormat::kJSON,
-    bool any_order = false
+    bool any_order = false,
+    NumberDigitBounds number_digit_bounds = {}
 );
 
 /*!
@@ -707,7 +716,8 @@ std::string JSONSchemaToEBNF(
     bool strict_mode = true,
     std::optional<int> max_whitespace_cnt = std::nullopt,
     JSONFormat json_format = JSONFormat::kJSON,
-    bool any_order = false
+    bool any_order = false,
+    NumberDigitBounds number_digit_bounds = {}
 );
 
 /*!

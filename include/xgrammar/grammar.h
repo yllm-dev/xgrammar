@@ -34,6 +34,26 @@ struct StructuralTagItem {
 struct NamedGrammar;
 
 /*!
+ * \brief Optional per-part decimal digit bounds for JSON Schema `integer` and `number` rules.
+ *
+ * Each set member must be positive (`>= 1`). Unset members leave the corresponding part
+ * unbounded (upstream default).
+ */
+struct NumberDigitBounds {
+  std::optional<int> max_integer_digits = std::nullopt;
+  std::optional<int> max_fraction_digits = std::nullopt;
+  std::optional<int> max_exponent_digits = std::nullopt;
+
+  bool operator==(const NumberDigitBounds& other) const {
+    return max_integer_digits == other.max_integer_digits &&
+           max_fraction_digits == other.max_fraction_digits &&
+           max_exponent_digits == other.max_exponent_digits;
+  }
+
+  bool operator!=(const NumberDigitBounds& other) const { return !(*this == other); }
+};
+
+/*!
  * \brief This class stores the abstract syntax tree (AST) of the Backus-Naur Form (BNF) grammar.
  * The BNF definition here is standard BNF, and the characters are represented using regex-style
  * character classes (e.g. [a-z], [^a-z]).
@@ -125,7 +145,8 @@ class Grammar {
       bool strict_mode = true,
       std::optional<int> max_whitespace_cnt = std::nullopt,
       bool print_converted_ebnf = false,
-      bool any_order = false
+      bool any_order = false,
+      NumberDigitBounds number_digit_bounds = {}
   );
 
   /*!

@@ -49,10 +49,18 @@ MiniMaxM3XMLToolCallingConverter::MiniMaxM3XMLToolCallingConverter(
     bool any_whitespace,
     std::optional<int> max_whitespace_cnt,
     RefResolver ref_resolver,
-    bool any_order
+    bool any_order,
+    NumberDigitBounds number_digit_bounds
 )
     : JSONSchemaConverter(
-          indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order
+          indent,
+          separators,
+          any_whitespace,
+          max_whitespace_cnt,
+          ref_resolver,
+          any_order,
+          {},
+          number_digit_bounds
       ) {}
 
 void MiniMaxM3XMLToolCallingConverter::AddBasicRules() {
