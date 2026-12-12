@@ -50,9 +50,9 @@ int32_t XMLToolCallingConverter::FormatDeepSeekParamSuffix(
     std::vector<int32_t> elements = {
         ByteString(is_string ? "\" string=\"true\">" : "\" string=\"false\">")
     };
-    if (!is_string) elements.push_back(WhitespaceExpression());
+    if (!is_string) elements.push_back(XMLWhitespaceExpression());
     elements.push_back(value_expr);
-    if (!is_string) elements.push_back(WhitespaceExpression());
+    if (!is_string) elements.push_back(XMLWhitespaceExpression());
     elements.push_back(ByteString(xml_wrapper_.parameter_suffix));
     return Sequence(elements);
   };

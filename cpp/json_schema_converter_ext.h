@@ -137,6 +137,7 @@ class XMLToolCallingConverter : public JSONSchemaConverter {
   ) override;
 
   std::string NextSeparator(bool is_end = false) override;
+  int32_t NextSeparatorExpression(bool is_end = false) override;
 
   void AddBasicRules() override;
 
@@ -153,6 +154,7 @@ class XMLToolCallingConverter : public JSONSchemaConverter {
   static const std::string kXMLObject;
   static const std::string kXMLVariableName;
 
+  int32_t XMLWhitespaceExpression();
   std::string XMLValue(const std::string& json_value) const;
   std::string EscapeAttrValue(const std::string& value) const;
 

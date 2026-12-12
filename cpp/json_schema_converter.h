@@ -443,7 +443,7 @@ class JSONSchemaConverter {
 
   int32_t WhitespaceExpression();
   int32_t FormattingExpression(const std::string& expression);
-  int32_t NextSeparatorExpression(bool is_end = false);
+  virtual int32_t NextSeparatorExpression(bool is_end = false);
   int32_t KeyPatternExpression();
 
   int32_t RegexExpression(

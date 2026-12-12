@@ -3819,9 +3819,13 @@ int32_t JSONSchemaConverter::GenerateObject(
 
   int32_t result = need_braces ? Sequence({ByteString("{"), content, ByteString("}")}) : content;
   if (could_be_empty) {
-    int32_t empty_content = any_whitespace_ ? WhitespaceExpression() : Empty();
-    int32_t empty_result =
-        need_braces ? Sequence({ByteString("{"), empty_content, ByteString("}")}) : empty_content;
+    int32_t empty_result = need_braces
+                               ? Sequence(
+                                     {ByteString("{"),
+                                      any_whitespace_ ? WhitespaceExpression() : Empty(),
+                                      ByteString("}")}
+                                 )
+                               : Empty();
     return has_content ? Choice({result, empty_result}) : empty_result;
   }
   return result;
@@ -4325,11 +4329,25 @@ int32_t XMLToolCallingConverter::GetKeyPatternExcluding(
   return JSONSchemaConverter::GetKeyPatternExcluding(properties, rule_name);
 }
 
+int32_t XMLToolCallingConverter::XMLWhitespaceExpression() {
+  if (max_whitespace_cnt_.has_value()) {
+    return WhitespaceExpression();
+  }
+  return Choice({ByteString("\n"), Empty()});
+}
+
 std::string XMLToolCallingConverter::NextSeparator(bool is_end) {
   if (nested_object_level_ <= 1) {
     return GetWhitespacePattern();
   }
   return JSONSchemaConverter::NextSeparator(is_end);
+}
+
+int32_t XMLToolCallingConverter::NextSeparatorExpression(bool is_end) {
+  if (nested_object_level_ <= 1 && json_format_ != JSONFormat::kCohereXML) {
+    return XMLWhitespaceExpression();
+  }
+  return JSONSchemaConverter::NextSeparatorExpression(is_end);
 }
 
 int32_t XMLToolCallingConverter::GenerateString(
@@ -4489,7 +4507,7 @@ int32_t XMLToolCallingConverter::FormatProperty(
     }
     std::vector<int32_t> elements = {FormatPropertyKey(key, schema)};
     if (!xml_wrapper_.value_wrapper_prefix.empty()) {
-      elements.push_back(WhitespaceExpression());
+      elements.push_back(XMLWhitespaceExpression());
       elements.push_back(ByteString(xml_wrapper_.value_wrapper_prefix));
     }
     // xml_string already accepts whitespace. Adding whitespace repetitions around it preserves the
@@ -4499,9 +4517,9 @@ int32_t XMLToolCallingConverter::FormatProperty(
     } else if (value_rule_id == builder_.GetRuleId(kXMLString)) {
       elements.push_back(RuleRef(value_rule_id));
     } else {
-      elements.push_back(WhitespaceExpression());
+      elements.push_back(XMLWhitespaceExpression());
       elements.push_back(RuleRef(value_rule_id));
-      elements.push_back(WhitespaceExpression());
+      elements.push_back(XMLWhitespaceExpression());
     }
     elements.push_back(ByteString(xml_wrapper_.parameter_suffix));
     return Sequence(elements);
@@ -4532,7 +4550,7 @@ int32_t XMLToolCallingConverter::FormatOtherProperty(
         )
     };
     if (!xml_wrapper_.value_wrapper_prefix.empty()) {
-      elements.push_back(WhitespaceExpression());
+      elements.push_back(XMLWhitespaceExpression());
       elements.push_back(ByteString(xml_wrapper_.value_wrapper_prefix));
     }
     if (json_format_ == JSONFormat::kQwenXML && nested_object_level_ == 1 && excludes_.empty() &&
@@ -4548,9 +4566,9 @@ int32_t XMLToolCallingConverter::FormatOtherProperty(
     } else if (value_rule_id == builder_.GetRuleId(kXMLString)) {
       elements.push_back(RuleRef(value_rule_id));
     } else {
-      elements.push_back(WhitespaceExpression());
+      elements.push_back(XMLWhitespaceExpression());
       elements.push_back(RuleRef(value_rule_id));
-      elements.push_back(WhitespaceExpression());
+      elements.push_back(XMLWhitespaceExpression());
     }
     elements.push_back(ByteString(xml_wrapper_.parameter_suffix));
     return Sequence(elements);
