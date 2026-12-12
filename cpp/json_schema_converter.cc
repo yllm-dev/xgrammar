@@ -2934,8 +2934,18 @@ int32_t JSONSchemaConverter::GenerateString(const StringSpec& spec, const std::s
     if (!excludes_.empty()) {
       WarnDroppedLengthConstraints(spec, rule_name);
     } else {
-      int32_t character =
-          builder_.AddCharacterClass({{'"', '"'}, {'\\', '\\'}, {'\r', '\r'}, {'\n', '\n'}}, true);
+      // Single JSON string code point: unescaped Unicode scalar value excluding raw control bytes
+      // (0x00..0x1f), '"', '\\', and UTF-8 surrogates (0xd800..0xdfff), OR a valid RFC 8259 escape
+      // sequence where UTF-16 surrogate pairs count as one code point and lone surrogates are
+      // rejected. Kept on the counted-repetition fast path via generalized single-item eligibility.
+      int32_t normal_character = builder_.AddCharacterClass(
+          {{0, 0x1f}, {'"', '"'}, {'\\', '\\'}, {0xd800, 0xdfff}}, true
+      );
+      static constexpr const char kBoundedEscapeRegex[] =
+          R"(\\(["\\/bfnrt]|u([0-9a-cA-Ce-fE-F][0-9a-fA-F]{3}|[dD]([0-7][0-9a-fA-F]{2}|[89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}))))";
+      int32_t escape_sequence =
+          RegexExpression(kBoundedEscapeRegex, /*json_string=*/false, /*force_cfg_expansion=*/false);
+      int32_t character = Choice({normal_character, escape_sequence});
       int32_t body = Repeat(rule_name + "_characters", character, spec.min_length, spec.max_length);
       return Sequence({ByteString("\""), body, ByteString("\"")});
     }
