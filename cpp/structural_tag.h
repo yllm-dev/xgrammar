@@ -99,6 +99,8 @@ struct JSONSchemaFormat {
   bool any_whitespace = true;
   // Optional fixed indentation width (in spaces) when any_whitespace is false.
   std::optional<int> indent = std::nullopt;
+  // Optional per-part decimal digit caps for JSON number and integer rules.
+  NumberDigitBounds number_digit_bounds = {};
   JSONSchemaFormat(
       std::string json_schema,
       std::string style = "json",
@@ -106,7 +108,8 @@ struct JSONSchemaFormat {
       std::optional<int> max_whitespace_cnt = std::nullopt,
       std::vector<std::string> excludes = {},
       bool any_whitespace = true,
-      std::optional<int> indent = std::nullopt
+      std::optional<int> indent = std::nullopt,
+      NumberDigitBounds number_digit_bounds = {}
   )
       : json_schema(std::move(json_schema)),
         style(std::move(style)),
@@ -114,7 +117,8 @@ struct JSONSchemaFormat {
         max_whitespace_cnt(max_whitespace_cnt),
         excludes(std::move(excludes)),
         any_whitespace(any_whitespace),
-        indent(indent) {}
+        indent(indent),
+        number_digit_bounds(number_digit_bounds) {}
   picojson::value ToJSON() const;
 };
 
