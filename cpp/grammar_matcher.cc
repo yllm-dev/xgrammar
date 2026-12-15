@@ -16,6 +16,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -1423,8 +1424,8 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
     temporary_input_bytes_.clear();
   }
   int pos = 0;
-  bool byte_path_success = true;
-  for (auto char_value : token) {
+  bool byte_path_success = !grammar_->IsTokenOnly(token_id);
+  for (auto char_value : byte_path_success ? std::string_view(token) : std::string_view()) {
     bool accepted = has_char_budget_rules_
                         ? AdvanceWithCharacterBudget(static_cast<uint8_t>(char_value), debug_print)
                         : Advance(static_cast<uint8_t>(char_value), debug_print);
@@ -1870,6 +1871,10 @@ void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
   std::vector<int32_t> byte_rejected_tokens;
 
   for (int32_t index : tokens_to_check) {
+    if (grammar_->IsTokenOnly(vocab[index].first)) {
+      byte_rejected_tokens.push_back(index);
+      continue;
+    }
     const std::string& token = vocab[index].second;
     int32_t common_prefix_length = 0;
     if (previous_index >= 0) {
@@ -2227,7 +2232,11 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
         }
 
         const auto& cur_token = sorted_decoded_vocab[cur_token_idx].second;
-        bool accepted = !cur_token.empty() || !has_char_budget_rules_;
+        // Under character budgets direct token edges enter the uncertain list for a runtime
+        // atomic check. Do not admit their token-only IDs via a coincident byte transition.
+        bool accepted = !has_char_budget_rules_ ||
+                        (!cur_token.empty() &&
+                         !grammar_->IsTokenOnly(sorted_decoded_vocab[cur_token_idx].first));
 
         // Step 2.1. Find the longest common prefix with the accepted part of the previous token.
         // We can reuse the previous matched size to avoid unnecessary matching.

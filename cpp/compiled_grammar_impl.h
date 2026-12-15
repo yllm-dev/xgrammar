@@ -237,6 +237,9 @@ class CompiledGrammar::Impl {
   friend std::size_t MemorySize(const Impl& impl);
 };
 
+/*! \brief Token-only IDs must be ordinary vocabulary entries (not stops or special tokens). */
+bool HasValidTokenOnlyIds(const Grammar& grammar, const TokenizerInfo& tokenizer_info);
+
 /*!
  * \brief Compute the counted-repetition fast path data for every mask in `cache`.
  *

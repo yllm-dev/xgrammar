@@ -3597,6 +3597,7 @@ class GrammarOptimizerImpl {
     ValidateLazyRules(result);
     RepetitionNormalizer::Apply(&result);
     GrammarFSMBuilder::Apply(&result);
+    result->token_only_ids = grammar->token_only_ids;
     result->optimized = true;
     return result;
   }
@@ -4484,15 +4485,28 @@ size_t MemorySize(const RuleLevelCache& manager) { return MemorySize(manager.Imp
 
 /*************************** Forward grammar constructors to their impl ***************************/
 
+static Grammar WithTokenPolicy(Grammar combined, const std::vector<Grammar>& grammars) {
+  if (!grammars.empty()) {
+    combined->token_only_ids = grammars.front()->token_only_ids;
+    for (const auto& grammar : grammars) {
+      XGRAMMAR_CHECK(grammar->token_only_ids == combined->token_only_ids)
+          << "Grammars must agree on token_only_ids";
+    }
+  }
+  return combined;
+}
+
 Grammar GrammarUnionFunctor::Apply(const std::vector<Grammar>& grammars) {
-  return GrammarUnionFunctorImpl().Apply(grammars);
+  return WithTokenPolicy(GrammarUnionFunctorImpl().Apply(grammars), grammars);
 }
 
 Grammar GrammarConcatFunctor::Apply(const std::vector<Grammar>& grammars) {
-  return GrammarConcatFunctorImpl().Apply(grammars);
+  return WithTokenPolicy(GrammarConcatFunctorImpl().Apply(grammars), grammars);
 }
 
 int32_t SubGrammarAdder::Apply(GrammarBuilder* builder, const Grammar& sub_grammar) {
+  XGRAMMAR_CHECK(sub_grammar->token_only_ids.empty())
+      << "A subgrammar cannot declare a grammar-wide token_only_ids policy";
   return SubGrammarAdderImpl().ApplyWithBuilder(builder, sub_grammar);
 }
 
@@ -4512,7 +4526,17 @@ void GrammarFSMBuilder::Apply(Grammar* grammar) { GrammarFSMBuilderImpl::Apply(g
 
 void RepetitionNormalizer::Apply(Grammar* grammar) { RepetitionNormalizerImpl().Apply(grammar); }
 
-void GrammarFSMHasher::Apply(Grammar* grammar) { GrammarFSMHasherImpl().Apply(grammar); }
+void GrammarFSMHasher::Apply(Grammar* grammar) {
+  GrammarFSMHasherImpl().Apply(grammar);
+  // A cross-grammar mask also depends on which token IDs can enter the byte automaton.
+  auto& impl = *grammar->ImplPtr();
+  if (impl.token_only_ids.empty()) return;
+  uint64_t hash = impl.token_only_ids.size();
+  for (auto id : impl.token_only_ids) hash = HashCombineMixed(hash, id);
+  for (auto& rule : impl.per_rule_fsm_hashes) {
+    if (rule.has_value()) rule = HashCombineMixed(rule.value(), hash);
+  }
+}
 
 std::optional<uint64_t> GrammarFSMHasher::HashSequence(
     const Grammar& grammar, int32_t sequence_id

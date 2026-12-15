@@ -33,7 +33,7 @@ std::size_t MemorySize(const Grammar::Impl& impl) {
          impl.suffix_stop_infos_.size() * sizeof(Grammar::Impl::SuffixStopInfo) +
          MemorySize(impl.grammar_expr_data_) + MemorySize(impl.grammar_expr_indptr_) +
          MemorySize(impl.complete_fsm) + MemorySize(impl.per_rule_fsms) +
-         MemorySize(impl.allow_empty_rule_ids);
+         MemorySize(impl.allow_empty_rule_ids) + MemorySize(impl.token_only_ids);
 }
 
 /******************* Grammar *******************/
@@ -198,6 +198,11 @@ std::ostream& operator<<(std::ostream& os, const Grammar& grammar) {
 }
 
 std::optional<std::string> Grammar::Impl::Validate() const {
+  int32_t previous = -1;
+  for (auto id : token_only_ids) {
+    if (id <= previous) return "token_only_ids must be nonnegative and strictly increasing";
+    previous = id;
+  }
   const int64_t num_rules = rules_.size();
   const int64_t num_exprs = grammar_expr_indptr_.size();
   const int64_t data_size = grammar_expr_data_.size();
@@ -415,6 +420,7 @@ picojson::value SerializeJSONValue(const Grammar::Impl& impl) {
     per_rule_refs.push_back(std::move(ref));
   }
   obj["per_rule_fsms"] = AutoSerializeJSONValue(per_rule_refs);
+  obj["token_only_ids"] = AutoSerializeJSONValue(impl.token_only_ids);
   obj["has_token_edges"] = AutoSerializeJSONValue(impl.has_token_edges);
   obj["allow_empty_rule_ids"] = AutoSerializeJSONValue(impl.allow_empty_rule_ids);
   obj["optimized"] = AutoSerializeJSONValue(impl.optimized);
@@ -446,6 +452,7 @@ std::optional<SerializationError> DeserializeJSONValue(
 
   std::vector<std::optional<PerRuleFsmSerializeRef>> per_rule_refs;
   if (auto err = deserialize_field("per_rule_fsms", &per_rule_refs)) return err;
+  if (auto err = deserialize_field("token_only_ids", &result->token_only_ids)) return err;
   if (auto err = deserialize_field("has_token_edges", &result->has_token_edges)) return err;
   if (auto err = deserialize_field("allow_empty_rule_ids", &result->allow_empty_rule_ids)) {
     return err;

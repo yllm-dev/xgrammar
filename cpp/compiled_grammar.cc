@@ -332,6 +332,14 @@ RepetitionTokenClass ClassifyRepetitionToken(
 
 }  // namespace
 
+bool HasValidTokenOnlyIds(const Grammar& grammar, const TokenizerInfo& tokenizer_info) {
+  const auto& indices = tokenizer_info.ImplPtr()->GetTokenIdToSortedVocabIndex();
+  for (int32_t id : grammar->token_only_ids) {
+    if (id < 0 || id >= static_cast<int32_t>(indices.size()) || indices[id] < 0) return false;
+  }
+  return true;
+}
+
 void PopulateRepeatInteriorBitsets(
     const Grammar& grammar,
     const TokenizerInfo& tokenizer_info,
@@ -356,6 +364,7 @@ void PopulateRepeatInteriorBitsets(
     std::map<int32_t, std::vector<int32_t>> tokens_by_repetitions;
     std::vector<int32_t> decided_indices;
     for (int32_t index = 0; index < static_cast<int32_t>(sorted_vocab.size()); ++index) {
+      if (grammar->IsTokenOnly(sorted_vocab[index].first)) continue;
       const auto token_class = ClassifyRepetitionToken(
           fsm, *counted_repetition_bodies[state.rule_id], sorted_vocab[index].second
       );
@@ -902,6 +911,9 @@ std::optional<SerializationError> DeserializeJSONValue(
     return ConstructDeserializeError(
         std::string("Tokenizer metadata mismatch: ") + error->what(), type_name
     );
+  }
+  if (!HasValidTokenOnlyIds(impl->grammar, tokenizer_info)) {
+    return ConstructDeserializeError("Invalid token_only_ids for tokenizer", type_name);
   }
   impl->tokenizer_info = tokenizer_info;
   if (object.find("adaptive_token_mask_cache") == object.end()) {

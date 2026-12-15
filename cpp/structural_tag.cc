@@ -422,7 +422,23 @@ Result<StructuralTag, ISTError> StructuralTagParser::ParseStructuralTag(const pi
   if (format.IsErr()) {
     return ResultErr<ISTError>(std::move(format).UnwrapErr());
   }
-  return ResultOk<StructuralTag>(std::move(format).Unwrap());
+  StructuralTag tag(std::move(format).Unwrap());
+  if (auto it = obj.find("token_only_ids"); it != obj.end()) {
+    if (!it->second.is<picojson::array>()) {
+      return ResultErr<ISTError>("token_only_ids must be an array");
+    }
+    auto& ids = tag.token_only_ids;
+    for (const auto& item : it->second.get<picojson::array>()) {
+      double id = item.is<double>() ? item.get<double>() : -1;
+      if (id < 0 || id > std::numeric_limits<int32_t>::max() || id != std::floor(id)) {
+        return ResultErr<ISTError>("token_only_ids must contain nonnegative token IDs");
+      }
+      ids.push_back(static_cast<int32_t>(id));
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  }
+  return ResultOk(std::move(tag));
 }
 
 Result<Format, ISTError> StructuralTagParser::ParseFormat(const picojson::value& value) {
@@ -2687,7 +2703,9 @@ Result<Grammar, StructuralTagError> StructuralTagToGrammar(
   if (result.IsErr()) {
     return ResultErr(std::move(result).UnwrapErr());
   }
-  return ResultOk(GrammarNormalizer::Apply(std::move(result).Unwrap()));
+  auto grammar = GrammarNormalizer::Apply(std::move(result).Unwrap());
+  grammar->token_only_ids = std::move(structural_tag.token_only_ids);
+  return ResultOk(std::move(grammar));
 }
 
 }  // namespace xgrammar
