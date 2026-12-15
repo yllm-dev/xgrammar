@@ -559,6 +559,12 @@ bool GrammarMatcherForTokenMaskCache::GetTokenMaskWithFirstCharacterCheck(
       while (skip_ptr < skip_size && token_edge_accepted[skip_ptr] < i) ++skip_ptr;
       if (skip_ptr < skip_size && token_edge_accepted[skip_ptr] == i) continue;
 
+      if (grammar_->IsTokenOnly(sorted_decoded_vocab[i].first)) {
+        // Reject this ID only. Its trie descendants and identical byte spellings remain valid.
+        if (fill_reject_indices) tmp_rejected_indices_.push_back(i);
+        continue;
+      }
+
       // Check if the current token is in the rejected range. i.e. check if the current token
       // is on the subtree of the rejected token.
       if (i < last_rejected_range) {
@@ -1265,6 +1271,8 @@ static void CheckTokenIdsInVocab(const Grammar& grammar, int vocab_size) {
 }
 
 CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_unoptimized) {
+  XGRAMMAR_CHECK(HasValidTokenOnlyIds(grammar_unoptimized, tokenizer_info_))
+      << "token_only_ids must identify vocabulary entries other than stop and special tokens";
   auto compiled_grammar_impl = std::make_shared<CompiledGrammar::Impl>();
   compiled_grammar_impl->grammar = GrammarOptimizer::Apply(grammar_unoptimized);
   compiled_grammar_impl->tokenizer_info = tokenizer_info_;
@@ -1849,6 +1857,8 @@ CompiledGrammar GrammarCompiler::Impl::CompileLark(
       );
     } else {
       const auto& grammar = std::get<Grammar>(named_grammar.grammar);
+      XGRAMMAR_CHECK(grammar->token_only_ids.empty())
+          << "Lark subgrammars cannot declare a grammar-wide token_only_ids policy";
       named_grammar_keys.push_back(
           {named_grammar.name,
            /*is_lark_source=*/false,
@@ -1870,7 +1880,8 @@ CompiledGrammar GrammarCompiler::Impl::CompileLark(
 }
 
 CompiledGrammar GrammarCompiler::Impl::CompileGrammar(const Grammar& grammar) {
-  if (!cache_enabled_) {
+  // The EBNF cache serializes only lexical productions, not the token-only policy.
+  if (!cache_enabled_ || !grammar->token_only_ids.empty()) {
     return no_cache_compiler_.CompileGrammar(grammar);
   }
   return grammar_level_cache_.Get(GrammarKey{grammar.ToString(), grammar->GetRootRule().name});

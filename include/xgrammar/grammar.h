@@ -171,7 +171,9 @@ class Grammar {
 
   /*!
    * \brief Construct a grammar from a structural tag string.
-   * \param structural_tag_json The structural tag string.
+   * \param structural_tag_json The structural tag string. Optional top-level token_only_ids
+   * lists non-stop, non-special vocabulary IDs accepted through token-level formats only.
+   * Other IDs with the same spelling can still match byte-level formats.
    * \param tokenizer_info Optional tokenizer info for resolving string token references.
    */
   static std::variant<Grammar, StructuralTagError> FromStructuralTag(

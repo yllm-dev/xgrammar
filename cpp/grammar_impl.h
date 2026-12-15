@@ -9,6 +9,7 @@
 
 #include <xgrammar/xgrammar.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -420,6 +421,14 @@ class Grammar::Impl {
 
   /*! \brief Whether complete_fsm has any kToken or kExcludeToken edge. */
   bool has_token_edges = false;
+
+  /*! \brief Sorted IDs which may traverse token edges, but never byte edges. */
+  std::vector<int32_t> token_only_ids;
+
+  bool IsTokenOnly(int32_t id) const {
+    return !token_only_ids.empty() &&
+           std::binary_search(token_only_ids.begin(), token_only_ids.end(), id);
+  }
 
   /*!
    * \brief The hash value for each rule's FSM.

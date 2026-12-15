@@ -412,6 +412,8 @@ struct StructuralTag {
   static constexpr const char* type = "structural_tag";
   Format format;
 
+  std::vector<int32_t> token_only_ids;
+
   StructuralTag(Format format) : format(std::move(format)) {}
 };
 

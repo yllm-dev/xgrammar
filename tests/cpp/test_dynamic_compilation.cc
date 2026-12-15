@@ -30,6 +30,73 @@ std::vector<int32_t> Mask(GrammarMatcher* matcher, int vocab_size) {
   return storage;
 }
 
+TEST(DynamicCompilation, TokenOnlyBoundariesPreserveLiteralBytes) {
+  TokenizerInfo info({"b", "b", "bc", "c", "<eos>"}, VocabType::RAW, 5, std::vector<int32_t>{4});
+  for (bool dynamic : {false, true}) {
+    GrammarCompiler compiler(info, 1, true, -1, dynamic);
+    std::string tail = R"("format":{"type":"sequence","elements":[
+      {"type":"const_string","value":"bc"},{"type":"token","token":0}]}})";
+    for (auto prefix : {"{", "{\"token_only_ids\":[0],", "{"}) {
+      auto compiled = compiler.CompileStructuralTag(prefix + tail);
+      auto restored = CompiledGrammar::DeserializeJSON(compiled.SerializeJSON(), info);
+      ASSERT_TRUE(std::holds_alternative<CompiledGrammar>(restored));
+      bool reserved = std::string(prefix) != "{";
+      for (auto grammar : {compiled, std::get<CompiledGrammar>(restored)}) {
+        GrammarMatcher matcher(grammar);
+        int32_t initial = Mask(&matcher, 5)[0];
+        EXPECT_EQ(initial & 7, reserved ? 6 : 7);
+        ASSERT_EQ(matcher.AcceptToken(0), !reserved);
+        if (!reserved) matcher.Rollback(1);
+        ASSERT_TRUE(matcher.AcceptToken(1));
+        ASSERT_TRUE(matcher.AcceptToken(3));
+        EXPECT_EQ(Mask(&matcher, 5)[0] & 7, 1);
+        ASSERT_TRUE(matcher.AcceptToken(0));
+        ASSERT_TRUE(matcher.AcceptToken(4));
+        ASSERT_TRUE(matcher.IsTerminated());
+        matcher.Rollback(4);
+        EXPECT_EQ(Mask(&matcher, 5)[0], initial);
+        ASSERT_TRUE(matcher.AcceptToken(2));
+        ASSERT_TRUE(matcher.AcceptToken(0));
+      }
+    }
+  }
+}
+
+TEST(DynamicCompilation, AtomicControlCannotLeaveTheMatchingByteBranchAlive) {
+  TokenizerInfo info({"b", "b", "c", "d"});
+  GrammarCompiler compiler(info, 1);
+  auto grammar = std::get<Grammar>(Grammar::FromStructuralTag(
+      R"({"token_only_ids":[0],"format":{"type":"or","elements":[
+        {"type":"const_string","value":"bc"},
+        {"type":"sequence","elements":[
+          {"type":"token","token":0},{"type":"const_string","value":"d"}]}]}})"
+  ));
+  auto restored = std::get<Grammar>(Grammar::DeserializeJSON(grammar.SerializeJSON()));
+  GrammarMatcher matcher(compiler.CompileGrammar(restored));
+  ASSERT_TRUE(matcher.AcceptToken(0));
+  EXPECT_EQ(Mask(&matcher, 4)[0] & 15, 1 << 3);
+  EXPECT_FALSE(matcher.AcceptToken(2));
+  matcher.Rollback(1);
+  ASSERT_TRUE(matcher.AcceptToken(1));
+  EXPECT_EQ(Mask(&matcher, 4)[0] & 15, 1 << 2);
+  EXPECT_FALSE(matcher.AcceptToken(3));
+}
+
+TEST(DynamicCompilation, TokenOnlyIdsRequireDecodableVocabularyTokens) {
+  auto info = TokenizerInfo::FromDecodedVocab(
+      {"a", "b", "c"}, VocabType::RAW, 3, std::vector<int32_t>{1}, false, std::vector<int32_t>{2}
+  );
+  GrammarCompiler compiler(info, 1);
+  for (std::string ids : {"null", "[-1]", "[0.5]", "[1]", "[2]", "[3]", "[1e20]", "[true]"}) {
+    EXPECT_THROW(
+        compiler.CompileStructuralTag(
+            R"({"format":{"type":"any_text"},"token_only_ids":)" + ids + "}"
+        ),
+        std::runtime_error
+    ) << ids;
+  }
+}
+
 TEST(DynamicCompilation, RuleCacheSharedAcrossGrammarsOutlivesCompiler) {
   TokenizerInfo info({"a", "b", "c", "ab", "ac", "x"});
   // A finite limit disables whole-grammar reuse, but rule-level reuse remains enabled.
