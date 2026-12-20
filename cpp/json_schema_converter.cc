@@ -4482,8 +4482,8 @@ int32_t XMLToolCallingConverter::GetKeyPatternExcluding(
 }
 
 int32_t XMLToolCallingConverter::XMLWhitespaceExpression() {
-  if (max_whitespace_cnt_.has_value()) {
-    return WhitespaceExpression();
+  if (max_whitespace_cnt_.has_value() && *max_whitespace_cnt_ == 0) {
+    return Empty();
   }
   return Choice({ByteString("\n"), Empty()});
 }

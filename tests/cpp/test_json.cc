@@ -52,5 +52,45 @@ TEST(JSONTest, JSONSchemaCarriageReturnWhitespaceModes) {
   EXPECT_FALSE(MatchesEntireString(capped, "{\r\n\r\"value\": 3}"));
 }
 
+TEST(JSONTest, XMLOuterWhitespaceRemainsOptionalNewlineWithBoundedInnerWhitespace) {
+  constexpr const char* kTag = R"({
+    "format": {
+      "type": "json_schema",
+      "json_schema": {
+        "type": "object",
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {"k": {"type": "integer"}},
+            "required": ["k"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["payload"],
+        "additionalProperties": false
+      },
+      "style": "qwen_xml",
+      "any_order": false,
+      "any_whitespace": true,
+      "max_whitespace_cnt": 2
+    }
+  })";
+  GrammarCompiler compiler(TokenizerInfo(std::vector<std::string>{}), 1, false);
+  auto compiled = compiler.CompileStructuralTag(kTag);
+
+  EXPECT_TRUE(MatchesEntireString(
+      compiled, "<parameter=payload>\n{\"k\":  1}\n</parameter>\n"
+  ));
+  EXPECT_FALSE(MatchesEntireString(
+      compiled, "<parameter=payload>\n{\"k\":   1}\n</parameter>\n"
+  ));
+  EXPECT_FALSE(MatchesEntireString(
+      compiled, " <parameter=payload>\n{\"k\": 1}\n</parameter>\n"
+  ));
+  EXPECT_FALSE(MatchesEntireString(
+      compiled, "<parameter=payload>\n{\"k\": 1}\n</parameter>  "
+  ));
+}
+
 }  // namespace
 }  // namespace xgrammar
